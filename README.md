@@ -1,8 +1,9 @@
 # VRChat Optimizer
 
-**One click to make VRChat look smoother and run better on your PC.** It detects your GPU,
-CPU, RAM, monitor and VR headset, then applies the best **official** settings for that
-hardware, and tells you exactly what to set in the few places it can't change for you.
+**One click to make VRChat look smoother and run better on your PC.** It checks your GPU,
+CPU, memory, monitor, disks and VR headset, finds what's holding VRChat back, applies the
+best **official** settings for that hardware, and gives you a before/after report with
+exactly what to set in the few places it can't change for you.
 
 The game itself stays exactly the same: no mods, nothing that touches `VRChat.exe` or
 Easy Anti-Cheat, so using this can't get your account banned. See [SAFETY.md](SAFETY.md).
@@ -27,10 +28,21 @@ Options: `Optimize-VRChat.cmd -Mode Quality` (sharper, needs headroom),
 |---|---|---|
 | VRChat `config.json` | Bigger download cache (sized to your free disk), 4K photos | Fewer re-downloads and hitches when people load in |
 | SteamVR (VRChat only) | Per-app render resolution matched to your GPU and headset | Supersampling is the best VR anti-aliasing; too much is the #1 cause of VR lag |
-| Windows (your user only) | VRChat on the high-performance GPU, Game Mode on, background recording off | Avoids the wrong GPU on laptops and stops recording overhead |
+| Windows (your user only) | VRChat on the high-performance GPU, Game Mode on, background recording off, optimizations for windowed games on | Avoids the wrong GPU on laptops, stops recording overhead, smoother desktop frame pacing |
+| Power plan (desktops) | Balanced or Power saver → High performance | Stops CPU downclocking between frames |
 
-Every old value is saved first to `%LOCALAPPDATA%\VRChatOptimizer\backups\<date>\`, and
-restore puts back exactly those values. No admin rights, no internet connection.
+## Health check
+
+It also tells you about the things that limit VRChat most, which no setting can fix:
+
+- **Single-channel memory** (one RAM stick): VRChat is very memory-bandwidth bound.
+- **XMP / EXPO off** (RAM running at its slow default speed).
+- Old GPU driver, monitor running below its refresh rate, cache on a hard drive, low disk space.
+- Laptop on battery, GPU scheduling off, and background apps such as Wallpaper Engine or RGB software.
+- A VR refresh rate your PC can't hold in VRChat.
+
+Every old value is saved first to `%LOCALAPPDATA%\VRChatOptimizer\backups\<date>\`, with a
+`report.html` showing before → after, and restore puts back exactly those values. No admin rights, no internet connection.
 
 ## What it tells you to do (tailored to your PC)
 
@@ -38,6 +50,8 @@ restore puts back exactly those values. No admin rights, no internet connection.
 - **DLDSR / VSR** for desktop: the exact factor and resolution for your monitor. This is
   the biggest anti-aliasing upgrade available on desktop.
 - **NVIDIA / AMD driver profile** settings for VRChat.
+- **Headset and streaming** settings: refresh rate, plus codec and bitrate for Steam Link,
+  Virtual Desktop or Quest Link based on your GPU (AV1 where both GPU and headset support it).
 - **Launch options**, copied to your clipboard (FPS cap for high refresh monitors, CPU
   affinity for dual-CCD Ryzen X3D chips).
 

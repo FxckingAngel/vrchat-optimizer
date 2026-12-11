@@ -19,6 +19,9 @@ param(
     [Parameter(ParameterSetName = 'Optimize')]
     [switch]$SkipWindows,
 
+    [Parameter(ParameterSetName = 'Optimize')]
+    [switch]$NoOpen,
+
     [Parameter(ParameterSetName = 'Restore', Mandatory = $true)]
     [switch]$Restore,
 
@@ -37,11 +40,17 @@ trap {
     exit 1
 }
 
+$ToolVersion = '3.0.0'
 $VRChatAppId = '438100'
 $OnWindows = ($env:OS -eq 'Windows_NT')
+$PowerPlans = @{
+    Balanced   = '381b4222-f694-41f0-9685-ff5bb260df2e'
+    High       = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+    PowerSaver = 'a1841308-3541-4fab-bc81-f71556f20b4a'
+}
 
 function Write-Title([string]$Text) { Write-Host ''; Write-Host "== $Text ==" -ForegroundColor Cyan }
-function Write-Item([string]$Label, [string]$Value) { Write-Host ("  {0,-22} {1}" -f $Label, $Value) }
+function Write-Item([string]$Label, [string]$Value) { Write-Host ("  {0,-20} {1}" -f $Label, $Value) }
 function Write-Ok([string]$Text) { Write-Host "  [ok] $Text" -ForegroundColor Green }
 function Write-Skip([string]$Text) { Write-Host "  [skip] $Text" -ForegroundColor Yellow }
 
@@ -55,7 +64,6 @@ function Read-JsonObject([string]$Path) {
 
 function Save-JsonObject([string]$Path, $Object) {
     $json = ConvertTo-Json -InputObject $Object -Depth 20
-
     $null = $json | ConvertFrom-Json
     $tmp = "$Path.tmp-vrcopt"
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -122,7 +130,7 @@ function Test-SteamVRRunning {
     return [bool](Get-Process -Name 'vrserver', 'vrmonitor' -ErrorAction SilentlyContinue)
 }
 
-function Get-GpuInfo {
+function Get-GpuList {
     $gpus = @()
     $classKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
     $vramByName = @{}
@@ -137,38 +145,93 @@ function Get-GpuInfo {
         $vram = 0
         if ($vramByName.ContainsKey($vc.Name)) { $vram = $vramByName[$vc.Name] }
         elseif ($vc.AdapterRAM) { $vram = [math]::Round([double]$vc.AdapterRAM / 1GB) }
+        $driverDays = -1
+        if ($vc.DriverDate) { $driverDays = [int]((Get-Date) - $vc.DriverDate).TotalDays }
         $gpus += [pscustomobject]@{
-            Name    = $vc.Name
-            VramGB  = $vram
-            Width   = $vc.CurrentHorizontalResolution
-            Height  = $vc.CurrentVerticalResolution
-            Refresh = $vc.CurrentRefreshRate
+            Name = $vc.Name; VramGB = $vram; DriverDays = $driverDays
+            Width = $vc.CurrentHorizontalResolution; Height = $vc.CurrentVerticalResolution
+            Refresh = $vc.CurrentRefreshRate; MaxRefresh = $vc.MaxRefreshRate
         }
     }
     return $gpus
 }
 
-function Get-Hardware {
+function Get-ActivePowerPlan {
+    $out = (& powercfg /getactivescheme 2>$null) -join ' '
+    if ($out -match '([0-9a-fA-F\-]{36})\s*\((.+)\)') {
+        return [pscustomobject]@{ Guid = $Matches[1].ToLowerInvariant(); Name = $Matches[2].Trim() }
+    }
+    return $null
+}
+
+function Get-DriveMediaType([string]$Path) {
+    try {
+        $letter = ([System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($Path))).Substring(0, 1)
+        $diskNumber = (Get-Partition -DriveLetter $letter -ErrorAction Stop).DiskNumber
+        $pd = Get-PhysicalDisk -ErrorAction Stop | Where-Object { [string]$_.DeviceId -eq [string]$diskNumber } | Select-Object -First 1
+        if ($pd) { return [string]$pd.MediaType }
+    } catch { Write-Verbose "Drive type unknown: $($_.Exception.Message)" }
+    return 'Unknown'
+}
+
+function Get-BackgroundApps {
+    if (-not $OnWindows) { return @() }
+    $known = [ordered]@{
+        'wallpaper32' = 'Wallpaper Engine'; 'wallpaper64' = 'Wallpaper Engine'
+        'iCUE' = 'Corsair iCUE'; 'ArmouryCrate' = 'Armoury Crate'; 'LightingService' = 'ASUS Aura'
+        'NZXT CAM' = 'NZXT CAM'; 'SignalRgb' = 'SignalRGB'; 'RazerAppEngine' = 'Razer Synapse'
+        'SteelSeriesGG' = 'SteelSeries GG'; 'Overwolf' = 'Overwolf'; 'medal' = 'Medal'
+        'MedalEncoder' = 'Medal'; 'obs64' = 'OBS Studio'; 'Lively' = 'Lively Wallpaper'
+    }
+    $running = @()
+    foreach ($p in Get-Process -ErrorAction SilentlyContinue) {
+        if ($known.Contains($p.ProcessName) -and ($running -notcontains $known[$p.ProcessName])) { $running += $known[$p.ProcessName] }
+    }
+    return $running
+}
+
+function Get-Hardware([string]$CacheDir) {
     if ($HardwareOverride) { return (Get-Content -LiteralPath $HardwareOverride -Raw | ConvertFrom-Json) }
 
-    $gpus = @(Get-GpuInfo)
-
+    $gpus = @(Get-GpuList)
     $gpu = $gpus | Sort-Object @{ Expression = { if ($_.Name -match 'NVIDIA|Radeon RX|Radeon Pro|Arc') { 0 } else { 1 } } },
                                @{ Expression = { $_.VramGB }; Descending = $true } | Select-Object -First 1
     $display = $gpus | Where-Object { $_.Width } | Select-Object -First 1
     $cpu = Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
     $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+    $sticks = @(Get-CimInstance -ClassName Win32_PhysicalMemory -ErrorAction SilentlyContinue)
+    $battery = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+    $hags = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -ErrorAction SilentlyContinue
+    $plan = Get-ActivePowerPlan
+    $ramSpeed = 0; $ramType = 0
+    if ($sticks.Count -gt 0) {
+        $s0 = $sticks[0]
+        if ($s0.PSObject.Properties.Name -contains 'ConfiguredClockSpeed' -and $s0.ConfiguredClockSpeed) { $ramSpeed = [int]$s0.ConfiguredClockSpeed }
+        elseif ($s0.Speed) { $ramSpeed = [int]$s0.Speed }
+        if ($s0.PSObject.Properties.Name -contains 'SMBIOSMemoryType') { $ramType = [int]$s0.SMBIOSMemoryType }
+    }
 
     return [pscustomobject]@{
-        GpuName      = if ($gpu) { $gpu.Name } else { 'Unknown' }
-        GpuVramGB    = if ($gpu) { $gpu.VramGB } else { 0 }
-        GpuCount     = $gpus.Count
-        CpuName      = if ($cpu) { $cpu.Name.Trim() } else { 'Unknown' }
-        CpuThreads   = if ($cpu) { $cpu.NumberOfLogicalProcessors } else { 0 }
-        RamGB        = if ($cs) { [math]::Round([double]$cs.TotalPhysicalMemory / 1GB) } else { 0 }
-        ScreenWidth  = if ($display) { $display.Width } else { 1920 }
-        ScreenHeight = if ($display) { $display.Height } else { 1080 }
-        ScreenHz     = if ($display) { $display.Refresh } else { 60 }
+        GpuName        = if ($gpu) { $gpu.Name } else { 'Unknown' }
+        GpuVramGB      = if ($gpu) { $gpu.VramGB } else { 0 }
+        GpuDriverDays  = if ($gpu) { $gpu.DriverDays } else { -1 }
+        CpuName        = if ($cpu) { $cpu.Name.Trim() } else { 'Unknown' }
+        CpuThreads     = if ($cpu) { $cpu.NumberOfLogicalProcessors } else { 0 }
+        RamGB          = if ($cs) { [math]::Round([double]$cs.TotalPhysicalMemory / 1GB) } else { 0 }
+        RamSticks      = $sticks.Count
+        RamSpeed       = $ramSpeed
+        RamType        = switch ($ramType) { 26 { 'DDR4' } 34 { 'DDR5' } 24 { 'DDR3' } default { '' } }
+        ScreenWidth    = if ($display) { $display.Width } else { 1920 }
+        ScreenHeight   = if ($display) { $display.Height } else { 1080 }
+        ScreenHz       = if ($display) { $display.Refresh } else { 60 }
+        ScreenMaxHz    = if ($display -and $display.MaxRefresh) { $display.MaxRefresh } else { 0 }
+        IsLaptop       = [bool]$battery
+        OnBattery      = [bool]($battery -and $battery.BatteryStatus -eq 1)
+        PowerPlanGuid  = if ($plan) { $plan.Guid } else { '' }
+        PowerPlanName  = if ($plan) { $plan.Name } else { '' }
+        HagsMode       = if ($hags -and ($hags.PSObject.Properties.Name -contains 'HwSchMode')) { [int]$hags.HwSchMode } else { 0 }
+        CacheDiskType  = Get-DriveMediaType $CacheDir
+        BackgroundApps = @(Get-BackgroundApps)
     }
 }
 
@@ -182,8 +245,8 @@ function Get-HeadsetInfo($SteamVRSettings) {
     $sv = Get-JsonProp $SteamVRSettings 'steamvr'
     if ($sv) { $info.Hz = Get-JsonProp $sv 'preferredRefreshRate' }
     switch ($info.Driver) {
-        'vrlink'      { $info.Streamer = 'Steam Link' }
-        'oculus'      { $info.Streamer = 'Meta Quest Link' }
+        'vrlink' { $info.Streamer = 'Steam Link' }
+        'oculus' { $info.Streamer = 'Meta Quest Link' }
         'VirtualDesktop' { $info.Streamer = 'Virtual Desktop' }
     }
     if ($OnWindows -and (Get-Process -Name 'VirtualDesktop.Streamer' -ErrorAction SilentlyContinue)) { $info.Streamer = 'Virtual Desktop' }
@@ -197,18 +260,37 @@ function Get-FreeDiskGB([string]$Path) {
     } catch { return 0 }
 }
 
-function Get-GpuTier([string]$Name) {
+function Get-GpuTier([string]$Name, [int]$VramGB) {
     $n = $Name.ToUpperInvariant()
-    if ($n -match 'RTX\s*(4080|4090|5080|5090|3090)|RTX\s*5070\s*TI|RTX\s*4070\s*TI\s*SUPER|RX\s*7900\s*XTX|RX\s*9070\s*XT') { return 4 }
-    if ($n -match 'RTX\s*(3070|3080|4070|5070)|RTX\s*2080\s*TI|RX\s*(6800|6900|6950|7800|7900|9070)|ARC\s*B770') { return 3 }
-    if ($n -match 'RTX\s*(2060|2070|2080|3060|4060|5060)|GTX\s*1080\s*TI|RX\s*(5700|6600|6650|6700|6750|7600|7700|9060)|ARC\s*(A750|A770|B570|B580)') { return 2 }
-    return 1
+    $tier = 1
+    if ($n -match 'RTX\s*(4080|4090|5080|5090|3090)|RTX\s*5070\s*TI|RTX\s*4070\s*TI\s*SUPER|RX\s*7900\s*XTX|RX\s*9070\s*XT') { $tier = 4 }
+    elseif ($n -match 'RTX\s*(3070|3080|4070|5070)|RTX\s*2080\s*TI|RX\s*(6800|6900|6950|7800|7900|9070)|ARC\s*B770') { $tier = 3 }
+    elseif ($n -match 'RTX\s*(2060|2070|2080|3060|4060|5060)|GTX\s*1080\s*TI|RX\s*(5700|6600|6650|6700|6750|7600|7700|9060)|ARC\s*(A750|A770|B570|B580)') { $tier = 2 }
+    if ($n -match 'LAPTOP|MOBILE|MAX-Q') { $tier = [math]::Max(1, $tier - 1) }
+    if ($VramGB -gt 0 -and $VramGB -le 4) { $tier = 1 }
+    elseif ($VramGB -gt 0 -and $VramGB -le 6) { $tier = [math]::Min($tier, 2) }
+    return $tier
 }
 
+function Get-CpuTier([string]$Name, [int]$RamSticks) {
+    $n = $Name.ToUpperInvariant()
+    $tier = 1
+    if ($n -match 'X3D') { $tier = 4 }
+    elseif ($n -match 'RYZEN\s*\d+\s*(7|9)\d{3}' -or $n -match 'I[579]-1[34]\d{3}' -or $n -match 'ULTRA\s*[579]\s*2\d\d' -or $n -match 'I[79]-12\d{3}') { $tier = 3 }
+    elseif ($n -match 'RYZEN\s*\d+\s*(5|6|8)\d{3}' -or $n -match 'I[3579]-1[234]\d{3}' -or $n -match 'I[79]-1[01]\d{3}' -or $n -match 'ULTRA\s*[579]\s*1\d\d') { $tier = 2 }
+
+    if ($RamSticks -eq 1) { $tier = [math]::Max(1, $tier - 1) }
+    return $tier
+}
+
+function Test-Av1Gpu([string]$Name) { return ($Name -match 'RTX\s*[45]0\d\d|RX\s*[79]\d{3}|ARC') }
+
 function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [double]$AutoSsPct, [int]$ExistingCache) {
-    $tier = Get-GpuTier $Hw.GpuName
+    $gpuTier = Get-GpuTier $Hw.GpuName ([int]$Hw.GpuVramGB)
+    $cpuTier = Get-CpuTier $Hw.CpuName ([int]$Hw.RamSticks)
+    $tier = $gpuTier
     if ($Mode -eq 'Quality') { $tier = [math]::Min(4, $tier + 1) }
-    if ($Mode -eq 'Performance') { $tier = [math]::Max(1, $tier - 1) }
+    if ($Mode -eq 'Performance') { $tier = [math]::Max(1, $tier - 1); $cpuTier = [math]::Max(1, $cpuTier - 1) }
     $isNvidia = $Hw.GpuName -match 'NVIDIA'
     $isRtx = $Hw.GpuName -match 'RTX'
     $isAmd = $Hw.GpuName -match 'AMD|Radeon'
@@ -219,14 +301,11 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
     if ($free -ge 400) { $cache = 200 } elseif ($free -ge 200) { $cache = 100 } elseif ($free -ge 100) { $cache = 50 }
     if ($ExistingCache -gt $cache) { $cache = $ExistingCache }
     $camW = 3840; $camH = 2160
-    if ($tier -le 1 -or $Hw.GpuVramGB -le 4) { $camW = 1920; $camH = 1080 }
+    if ($tier -le 1 -or ($Hw.GpuVramGB -gt 0 -and $Hw.GpuVramGB -le 4)) { $camW = 1920; $camH = 1080 }
     $config = [ordered]@{
-        cache_size            = $cache
-        cache_expiry_delay    = 60
-        camera_res_width      = $camW
-        camera_res_height     = $camH
-        screenshot_res_width  = $camW
-        screenshot_res_height = $camH
+        cache_size = $cache; cache_expiry_delay = 60
+        camera_res_width = $camW; camera_res_height = $camH
+        screenshot_res_width = $camW; screenshot_res_height = $camH
     }
     if ($CacheDirectory) { $config['cache_directory'] = ($CacheDirectory -replace '\\', '/') }
 
@@ -234,9 +313,14 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
     $msaaVR = @('', 'x2', 'x4', 'x4', 'x8')[$tier]
     $mirror = @('', 'Quarter', 'Half', 'Half', 'Full')[$tier]
     $shadows = @('', 'Low', 'Medium', 'High', 'High')[$tier]
-    $shown = 10
-    if ($Hw.RamGB -ge 32) { $shown = 30 } elseif ($Hw.RamGB -ge 16) { $shown = 20 }
-    if ($tier -ge 4 -and $Hw.RamGB -ge 32) { $shown = 40 }
+    $pixelLights = @('', 'Low', 'Medium', 'Medium', 'High')[$tier]
+
+    $shown = @(0, 10, 15, 25, 35)[$cpuTier]
+    if ($Hw.RamGB -le 8) { $shown = [math]::Min($shown, 10) }
+    elseif ($Hw.RamGB -lt 32) { $shown = [math]::Min($shown, 25) }
+    $hide = if ($cpuTier -le 2) { '20 m' } else { 'Off (25 m in big events)' }
+    $block = if ($cpuTier -le 1 -or $Hw.RamGB -le 8) { 'Poor and Below' } else { 'Very Poor' }
+    $maxUncompressed = if ($Hw.RamGB -le 16) { '250 MB' } else { '300 MB' }
 
     $dsr = $null
     if ($tier -ge 2) {
@@ -254,12 +338,12 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
             }
         }
     }
-
     if ($dsr -and $tier -le 2) { $msaaDesktop = 'x2 with DLDSR/VSR (x4 without)' }
 
     $hz = 90
     if ($Headset.Hz) { $hz = [int]$Headset.Hz }
     if ($AutoSsPct -gt 0) {
+
         $factor = @{ Auto = 0.8; Balanced = 0.8; Quality = 1.0; Performance = 0.65 }[$Mode]
         $target = [math]::Round($AutoSsPct * $factor / 5) * 5
     } else {
@@ -268,6 +352,8 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
     }
     $perApp = [math]::Round(($target / $GlobalSsPct * 100) / 5) * 5
     $perApp = [math]::Max(20, [math]::Min(500, $perApp))
+    $vrHzRec = @(0, 72, 90, 90, 120)[[math]::Min($tier, $cpuTier + 1)]
+    if ($tier -eq 3 -and $cpuTier -ge 3) { $vrHzRec = 120 }
 
     $launch = @()
     if ($Hw.ScreenHz -gt 90) { $launch += "--fps=$($Hw.ScreenHz)" }
@@ -276,12 +362,113 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
     elseif ($Hw.CpuName -match '(7900X3D|9900X3D)') { $launch += '--affinity=FFF'; $affinityNote = 'keeps VRChat on the 3D V-Cache cores' }
 
     return [pscustomobject]@{
-        Tier = $tier; IsNvidia = $isNvidia; IsRtx = $isRtx; IsAmd = $isAmd
+        GpuTier = $gpuTier; CpuTier = $cpuTier; Tier = $tier
+        IsNvidia = $isNvidia; IsRtx = $isRtx; IsAmd = $isAmd
         FreeDiskGB = $free; Config = $config
-        MsaaDesktop = $msaaDesktop; MsaaVR = $msaaVR; Mirror = $mirror; Shadows = $shadows; MaxShown = $shown
-        Dsr = $dsr; VrHz = $hz; VrTarget = $target; VrPerApp = [int]$perApp; GlobalSsPct = $GlobalSsPct
+        MsaaDesktop = $msaaDesktop; MsaaVR = $msaaVR; Mirror = $mirror; Shadows = $shadows; PixelLights = $pixelLights
+        MaxShown = $shown; HideBeyond = $hide; Block = $block; MaxUncompressed = $maxUncompressed
+        Dsr = $dsr; VrHz = $hz; VrHzRec = $vrHzRec; VrTarget = $target; VrPerApp = [int]$perApp; GlobalSsPct = $GlobalSsPct
         Launch = ($launch -join ' '); AffinityNote = $affinityNote
     }
+}
+
+function Get-HealthChecks($Hw, $Plan, $Headset) {
+    $checks = New-Object System.Collections.Generic.List[object]
+    $add = { param($Status, $Area, $Finding, $Fix) $checks.Add([pscustomobject]@{ Status = $Status; Area = $Area; Finding = $Finding; Fix = $Fix }) }
+
+    if ($Hw.RamSticks -eq 1) {
+        & $add 'warn' 'Memory' 'One memory stick: your RAM runs in single-channel mode, at half the bandwidth.' 'VRChat is very sensitive to memory bandwidth. Adding a matching second stick (same size and speed) is one of the biggest FPS upgrades for busy instances.'
+    } elseif ($Hw.RamSticks -ge 2) {
+        & $add 'ok' 'Memory' "$($Hw.RamSticks) memory sticks (dual channel)." ''
+    }
+    if ($Hw.RamType -eq 'DDR4' -and $Hw.RamSpeed -gt 0 -and $Hw.RamSpeed -le 2666) {
+        & $add 'warn' 'Memory speed' "DDR4 running at $($Hw.RamSpeed) MT/s, the safe default." 'Enable XMP in your BIOS so the RAM runs at its rated speed (usually 3200-3600). Free and safe.'
+    } elseif ($Hw.RamType -eq 'DDR5' -and $Hw.RamSpeed -gt 0 -and $Hw.RamSpeed -le 4800) {
+        & $add 'warn' 'Memory speed' "DDR5 running at $($Hw.RamSpeed) MT/s, the safe default." 'Enable XMP or EXPO in your BIOS so the RAM runs at its rated speed (often 6000). Free and safe.'
+    } elseif ($Hw.RamSpeed -gt 0) {
+        & $add 'ok' 'Memory speed' "$($Hw.RamType) at $($Hw.RamSpeed) MT/s (XMP/EXPO active)." ''
+    }
+    if ($Hw.RamGB -gt 0 -and $Hw.RamGB -lt 16) {
+        & $add 'warn' 'Memory size' "$($Hw.RamGB) GB RAM." '16 GB is the practical minimum for VRChat, 32 GB for big events. Keep avatar limits strict until then.'
+    } elseif ($Hw.RamGB -gt 0 -and $Hw.RamGB -lt 32) {
+        & $add 'info' 'Memory size' "$($Hw.RamGB) GB RAM." 'Fine for most instances. 32 GB helps in large events with many avatars.'
+    } elseif ($Hw.RamGB -ge 32) {
+        & $add 'ok' 'Memory size' "$($Hw.RamGB) GB RAM." ''
+    }
+
+    if ($Hw.GpuDriverDays -gt 180) {
+        & $add 'warn' 'GPU driver' "Your GPU driver is about $([int]($Hw.GpuDriverDays / 30)) months old." 'Update it from the NVIDIA App or AMD Software. VR fixes ship often.'
+    } elseif ($Hw.GpuDriverDays -ge 0) {
+        & $add 'ok' 'GPU driver' 'Recent GPU driver.' ''
+    }
+
+    if ($Hw.ScreenMaxHz -gt $Hw.ScreenHz -and $Hw.ScreenHz -gt 0) {
+        & $add 'warn' 'Monitor' "Your monitor runs at $($Hw.ScreenHz) Hz but supports $($Hw.ScreenMaxHz) Hz." 'Settings > System > Display > Advanced display > Choose a refresh rate.'
+    }
+
+    $highPlan = ($Hw.PowerPlanGuid -eq $PowerPlans.High) -or ($Hw.PowerPlanName -match 'High|Ultimate')
+    if ($Hw.PowerPlanGuid -and -not $highPlan) {
+        if ($Hw.IsLaptop) {
+            & $add 'info' 'Power plan' "$($Hw.PowerPlanName)." 'On a laptop, plug in and pick Best performance (Settings > System > Power) before playing.'
+        } else {
+            & $add 'fix' 'Power plan' "$($Hw.PowerPlanName)." 'This tool switches it to High performance (reversible).'
+        }
+    } elseif ($Hw.PowerPlanName) {
+        & $add 'ok' 'Power plan' "$($Hw.PowerPlanName)." ''
+    }
+    if ($Hw.OnBattery) { & $add 'warn' 'Power' 'Running on battery.' 'Plug in: laptops cut GPU power hard on battery.' }
+
+    if ($Hw.HagsMode -eq 1) {
+        & $add 'info' 'GPU scheduling' 'Hardware-accelerated GPU scheduling is off.' 'Usually better on with recent GPUs: Settings > System > Display > Graphics > Change default graphics settings. Needs a restart; turn it back off if VR stutters.'
+    } elseif ($Hw.HagsMode -eq 2) {
+        & $add 'ok' 'GPU scheduling' 'Hardware-accelerated GPU scheduling is on.' ''
+    }
+
+    if ($Hw.CacheDiskType -eq 'HDD') {
+        & $add 'warn' 'Cache drive' 'VRChat''s download cache is on a hard drive.' 'Move it to an SSD: run the optimizer with -CacheDirectory "X:/VRChatCache" on an SSD.'
+    } elseif ($Hw.CacheDiskType -eq 'SSD') {
+        & $add 'ok' 'Cache drive' "Cache on an SSD ($($Plan.FreeDiskGB) GB free)." ''
+    }
+    if ($Plan.FreeDiskGB -gt 0 -and $Plan.FreeDiskGB -lt 50) {
+        & $add 'warn' 'Disk space' "Only $($Plan.FreeDiskGB) GB free on the cache drive." 'Free some space so the cache can grow; a full drive also slows Windows down.'
+    }
+
+    $apps = @($Hw.BackgroundApps)
+    if ($apps.Count -gt 0) {
+        & $add 'info' 'Background apps' ('Running: ' + ($apps -join ', ') + '.') 'These use CPU or GPU time. Close the ones you don''t need before VR sessions (OBS is fine if you stream).'
+    }
+
+    if ($Headset.Model -and $Plan.VrHz -gt $Plan.VrHzRec) {
+        & $add 'warn' 'Headset refresh' "Headset runs at $($Plan.VrHz) Hz." "On this PC, $($Plan.VrHzRec) Hz is much easier to hold in VRChat and lets you keep a sharper image. Change it in the headset's streaming app or SteamVR."
+    }
+    return , $checks
+}
+
+function Get-VrAdvice($Hw, $Headset, $Plan) {
+    $lines = New-Object System.Collections.Generic.List[string]
+    if (-not $Headset.Model) { return , $lines }
+    $model = [string]$Headset.Model
+    $av1 = ($model -match 'Quest\s*3') -and (Test-Av1Gpu $Hw.GpuName)
+    $lines.Add("Refresh rate: $($Plan.VrHzRec) Hz. VRChat MSAA in VR: $($Plan.MsaaVR).")
+    $lines.Add('Set render resolution in one place only (this tool uses SteamVR per-app); leave the streaming app at its default so the two don''t multiply.')
+    switch ($Headset.Streamer) {
+        'Steam Link' {
+            if ($av1) { $lines.Add('Steam Link: your GPU and headset both support AV1, which looks best at a given bitrate. Raise the bitrate in Steam Link''s streaming settings in the headset a step at a time until you see stutter, then go back one step.') }
+            else { $lines.Add('Steam Link: raise the bitrate in Steam Link''s streaming settings in the headset a step at a time until you see stutter, then go back one step.') }
+            $lines.Add('Use 5 GHz or 6 GHz Wi-Fi with the PC wired to the router, ideally in the same room.')
+        }
+        'Virtual Desktop' {
+            if ($av1) { $lines.Add('Virtual Desktop: codec AV1, bitrate 150-200 Mbps, quality preset High (Ultra if FPS allows), SSW off when you hold frame rate.') }
+            else { $lines.Add('Virtual Desktop: codec H.264+, bitrate 300-400 Mbps on Wi-Fi 6, quality preset High, SSW off when you hold frame rate.') }
+        }
+        'Meta Quest Link' {
+            $lines.Add('Quest Link: Meta Quest Link app > Devices > Graphics preferences, refresh rate as above. On a cable, a higher encode bitrate improves clarity; on Air Link raise the bitrate slider in the headset.')
+        }
+        default {
+            if ($model -match 'Index') { $lines.Add('Valve Index: 90 or 120 Hz; 144 Hz is very hard to hold in VRChat.') }
+        }
+    }
+    return , $lines
 }
 
 function Get-BackupRoot {
@@ -297,11 +484,8 @@ function Save-Manifest($Manifest, [string]$Dir) {
 
 function New-Manifest {
     return [pscustomobject]@{
-        Created  = (Get-Date).ToString('s')
-        Tool     = 'VRChat Optimizer'
-        Config   = $null
-        SteamVR  = $null
-        Registry = @()
+        Created = (Get-Date).ToString('s'); Tool = "VRChat Optimizer $ToolVersion"
+        Config = $null; SteamVR = $null; Registry = @(); PowerPlan = $null
     }
 }
 
@@ -335,6 +519,12 @@ function Set-SteamVRResolution($Manifest, [string]$Path, [int]$Percent) {
     Save-JsonObject $Path $obj
 }
 
+function Get-RegistryValue([string]$Key, [string]$Name) {
+    $props = Get-ItemProperty -Path $Key -ErrorAction SilentlyContinue
+    if ($props -and ($props.PSObject.Properties.Name -contains $Name)) { return $props.$Name }
+    return $null
+}
+
 function Set-RegistryValueTracked($Manifest, [string]$Key, [string]$Name, $Value, [string]$Kind) {
     $existed = $false; $old = $null
     $props = Get-ItemProperty -Path $Key -ErrorAction SilentlyContinue
@@ -345,6 +535,25 @@ function Set-RegistryValueTracked($Manifest, [string]$Key, [string]$Name, $Value
     New-ItemProperty -Path $Key -Name $Name -Value $Value -PropertyType $Kind -Force | Out-Null
 }
 
+function Get-MergedDxSettings([string]$Current) {
+
+    $pairs = [ordered]@{}
+    if ($Current) {
+        foreach ($part in $Current.Split(';')) {
+            if ($part -match '^\s*([^=]+)=(.*)$') { $pairs[$Matches[1].Trim()] = $Matches[2].Trim() }
+        }
+    }
+    $pairs['SwapEffectUpgradeEnable'] = '1'
+    return ((@($pairs.Keys) | ForEach-Object { "$_=$($pairs[$_])" }) -join ';') + ';'
+}
+
+function Set-PowerPlanTracked($Manifest, [string]$OldGuid, [string]$NewGuid) {
+    $Manifest.PowerPlan = [pscustomobject]@{ Old = $OldGuid; New = $NewGuid }
+    Save-Manifest $Manifest $script:backupDir
+    & powercfg /setactive $NewGuid
+    if ($LASTEXITCODE -ne 0) { throw "powercfg could not switch the power plan (exit code $LASTEXITCODE)." }
+}
+
 function Invoke-Restore {
     $root = Get-BackupRoot
     $latest = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
@@ -353,7 +562,6 @@ function Invoke-Restore {
     if (-not $latest) { throw "No backup to restore in $root." }
     $m = Get-Content -LiteralPath (Join-Path $latest.FullName 'manifest.json') -Raw | ConvertFrom-Json
     Write-Title "Restoring backup from $($latest.Name)"
-
     if (-not $PSCmdlet.ShouldProcess($latest.FullName, 'Restore all settings from backup')) { return }
 
     if ($m.Config) {
@@ -393,18 +601,89 @@ function Invoke-Restore {
     }
 
     foreach ($r in @($m.Registry)) {
-        if ($r.Existed) {
-            New-ItemProperty -Path $r.Key -Name $r.Name -Value $r.Value -PropertyType $r.Kind -Force | Out-Null
-        } else {
-            Remove-ItemProperty -Path $r.Key -Name $r.Name -ErrorAction SilentlyContinue
-        }
+        if ($r.Existed) { New-ItemProperty -Path $r.Key -Name $r.Name -Value $r.Value -PropertyType $r.Kind -Force | Out-Null }
+        else { Remove-ItemProperty -Path $r.Key -Name $r.Name -ErrorAction SilentlyContinue }
         Write-Ok "Windows setting restored: $($r.Name)"
+    }
+
+    if ((Test-JsonProp $m 'PowerPlan') -and $m.PowerPlan) {
+        & powercfg /setactive $m.PowerPlan.Old
+        Write-Ok 'Power plan restored.'
     }
 
     if ($partial) { return }
     Rename-Item -LiteralPath $latest.FullName -NewName ($latest.Name + '.restored')
     Write-Host ''
     Write-Host 'Done. Everything this tool changed is back to how it was.' -ForegroundColor Green
+}
+
+function ConvertTo-HtmlText($Text) { return [System.Net.WebUtility]::HtmlEncode([string]$Text) }
+
+function New-HtmlReport([string]$Path, $Hw, $Headset, $Plan, $Changes, $Checks, $Manual, $VrAdvice, [bool]$Applied) {
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append(@'
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VRChat Optimizer report</title><style>
+:root{--bg:#0f1115;--card:#171a21;--line:#2a2f3a;--text:#e6e8ee;--dim:#9aa3b2;--ok:#3fb950;--warn:#d29922;--fix:#58a6ff;--info:#8b949e}
+@media (prefers-color-scheme: light){:root{--bg:#f6f7f9;--card:#fff;--line:#e3e6eb;--text:#1b1f24;--dim:#5b6573;--ok:#1a7f37;--warn:#9a6700;--fix:#0969da;--info:#57606a}}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,"Segoe UI",sans-serif}
+main{max-width:1000px;margin:0 auto;padding:32px 20px}h1{font-size:26px;margin:0 0 4px}h2{font-size:18px;margin:32px 0 10px}
+.sub{color:var(--dim);margin:0 0 20px}.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 18px;margin:10px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}.grid .card{margin:0}.k{color:var(--dim);font-size:13px}.v{font-weight:600}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}tr:last-child td{border-bottom:0}th{color:var(--dim);font-weight:500;font-size:13px}
+.pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;font-weight:600;border:1px solid currentColor;white-space:nowrap}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.fix{color:var(--fix)}.info{color:var(--info)}.arrow{color:var(--dim)}ul{margin:6px 0;padding-left:20px}
+</style></head><body><main>
+'@)
+    $state = if ($Applied) { 'Changes applied. Undo any time with Restore-VRChat.cmd.' } else { 'Report only: nothing was changed.' }
+    [void]$sb.Append("<h1>VRChat Optimizer report</h1><p class=`"sub`">$(ConvertTo-HtmlText (Get-Date).ToString('f')) &middot; v$ToolVersion &middot; $(ConvertTo-HtmlText $state)</p>")
+
+    $hsText = 'None found'
+    if ($Headset.Model) {
+        $hsText = [string]$Headset.Model
+        if ($Headset.Streamer) { $hsText += " via $($Headset.Streamer)" }
+        if ($Headset.Hz) { $hsText += " @ $($Headset.Hz) Hz" }
+    }
+    $sticksText = if ($Hw.RamSticks -eq 1) { '1 stick' } else { "$($Hw.RamSticks) sticks" }
+    $tiles = [ordered]@{
+        'GPU'            = "$($Hw.GpuName) ($($Hw.GpuVramGB) GB)"
+        'CPU'            = $Hw.CpuName
+        'Memory'         = "$($Hw.RamGB) GB $($Hw.RamType) @ $($Hw.RamSpeed) MT/s, $sticksText"
+        'Monitor'        = "$($Hw.ScreenWidth)x$($Hw.ScreenHeight) @ $($Hw.ScreenHz) Hz"
+        'VR headset'     = $hsText
+        'Settings level' = ("GPU {0}/4, CPU {1}/4, mode {2}" -f $Plan.GpuTier, $Plan.CpuTier, $Mode)
+    }
+    [void]$sb.Append('<h2>Your PC</h2><div class="grid">')
+    foreach ($k in $tiles.Keys) { [void]$sb.Append("<div class=`"card`"><div class=`"k`">$(ConvertTo-HtmlText $k)</div><div class=`"v`">$(ConvertTo-HtmlText $tiles[$k])</div></div>") }
+    [void]$sb.Append('</div>')
+
+    [void]$sb.Append('<h2>Health check</h2><div class="card"><table><tr><th></th><th>Area</th><th>Finding</th><th>What to do</th></tr>')
+    foreach ($c in $Checks) {
+        $label = @{ ok = 'OK'; warn = 'Check'; fix = 'Fixing'; info = 'Tip' }[$c.Status]
+        [void]$sb.Append("<tr><td><span class=`"pill $($c.Status)`">$label</span></td><td>$(ConvertTo-HtmlText $c.Area)</td><td>$(ConvertTo-HtmlText $c.Finding)</td><td>$(ConvertTo-HtmlText $c.Fix)</td></tr>")
+    }
+    [void]$sb.Append('</table></div>')
+
+    [void]$sb.Append('<h2>Before &rarr; after</h2><div class="card"><table><tr><th>Area</th><th>Setting</th><th>Before</th><th></th><th>After</th><th>Status</th></tr>')
+    foreach ($c in $Changes) {
+        $cls = @{ applied = 'ok'; planned = 'fix'; skipped = 'warn'; unchanged = 'info' }[$c.Status]
+        $label = @{ applied = 'Applied'; planned = 'Will change'; skipped = 'Skipped'; unchanged = 'Already good' }[$c.Status]
+        [void]$sb.Append("<tr><td>$(ConvertTo-HtmlText $c.Area)</td><td>$(ConvertTo-HtmlText $c.Setting)</td><td>$(ConvertTo-HtmlText $c.Before)</td><td class=`"arrow`">&rarr;</td><td><b>$(ConvertTo-HtmlText $c.After)</b></td><td><span class=`"pill $cls`">$label</span> <span class=`"k`">$(ConvertTo-HtmlText $c.Note)</span></td></tr>")
+    }
+    [void]$sb.Append('</table></div>')
+
+    [void]$sb.Append('<h2>Set these yourself</h2><div class="card"><table><tr><th>Where</th><th>Setting</th><th>Value</th></tr>')
+    foreach ($m in $Manual) { [void]$sb.Append("<tr><td>$(ConvertTo-HtmlText $m.Where)</td><td>$(ConvertTo-HtmlText $m.Setting)</td><td><b>$(ConvertTo-HtmlText $m.Value)</b></td></tr>") }
+    [void]$sb.Append('</table></div>')
+
+    if ($VrAdvice.Count -gt 0) {
+        [void]$sb.Append('<h2>VR headset and streaming</h2><div class="card"><ul>')
+        foreach ($l in $VrAdvice) { [void]$sb.Append("<li>$(ConvertTo-HtmlText $l)</li>") }
+        [void]$sb.Append('</ul></div>')
+    }
+    [void]$sb.Append('<p class="sub">Official settings only: VRChat itself, its files and Easy Anti-Cheat are never touched.</p></main></body></html>')
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $sb.ToString(), $utf8NoBom)
 }
 
 if ($Restore) { Invoke-Restore; return }
@@ -426,12 +705,12 @@ if ($CacheDirectory) {
     $cacheDir = Get-JsonProp $existingConfig 'cache_directory'
 }
 
-Write-Title 'Detecting your PC'
-$hw = Get-Hardware
+Write-Title "VRChat Optimizer $ToolVersion - checking your PC"
+$hw = Get-Hardware $cacheDir
 $headset = Get-HeadsetInfo $vrSettings
 Write-Item 'GPU' ("{0} ({1} GB)" -f $hw.GpuName, $hw.GpuVramGB)
 Write-Item 'CPU' ("{0}, {1} threads" -f $hw.CpuName, $hw.CpuThreads)
-Write-Item 'RAM' ("{0} GB" -f $hw.RamGB)
+Write-Item 'Memory' ("{0} GB {1} @ {2} MT/s, {3} stick(s)" -f $hw.RamGB, $hw.RamType, $hw.RamSpeed, $hw.RamSticks)
 Write-Item 'Monitor' ("{0}x{1} @ {2} Hz" -f $hw.ScreenWidth, $hw.ScreenHeight, $hw.ScreenHz)
 if ($headset.Model) {
     $via = if ($headset.Streamer) { " via $($headset.Streamer)" } else { '' }
@@ -455,100 +734,147 @@ $existingCache = 0
 if (Test-JsonProp $existingConfig 'cache_size') { [void][int]::TryParse([string](Get-JsonProp $existingConfig 'cache_size'), [ref]$existingCache) }
 
 $plan = Get-Plan $hw $headset $cacheDir $globalSs $autoSs $existingCache
-$tierName = @('', 'Entry', 'Mid-range', 'High', 'Enthusiast')[$plan.Tier]
-Write-Item 'Settings level' "$tierName ($Mode)"
+Write-Item 'Settings level' ("GPU {0}/4, CPU {1}/4 ({2})" -f $plan.GpuTier, $plan.CpuTier, $Mode)
 
-Write-Title 'What this tool will change (all reversible with -Restore)'
-Write-Host '  VRChat config.json:'
-foreach ($k in $plan.Config.Keys) {
-    $old = if (Test-JsonProp $existingConfig $k) { Get-JsonProp $existingConfig $k } else { '(default)' }
-    Write-Host ("    {0,-22} {1} -> {2}" -f $k, $old, $plan.Config[$k])
+$checks = Get-HealthChecks $hw $plan $headset
+Write-Title 'Health check'
+foreach ($c in $checks) {
+    $color = @{ ok = 'Green'; warn = 'Yellow'; fix = 'Cyan'; info = 'Gray' }[$c.Status]
+    $tag = @{ ok = '[ok]  '; warn = '[!]   '; fix = '[fix] '; info = '[tip] ' }[$c.Status]
+    Write-Host ("  {0}{1}: {2}" -f $tag, $c.Area, $c.Finding) -ForegroundColor $color
+    if ($c.Fix -and $c.Status -ne 'ok') { Write-Host "        $($c.Fix)" }
 }
-Write-Host ("    (cache sized from {0} GB free on the cache drive)" -f $plan.FreeDiskGB)
 
-$doSteamVR = $false
-if ($SkipSteamVR) {
-    Write-Host '  SteamVR: skipped (-SkipSteamVR).'
-} elseif (-not $vrSettings) {
-    Write-Host '  SteamVR: not installed or never run, nothing to change.'
-} else {
+$changes = New-Object System.Collections.Generic.List[object]
+function Add-Change([string]$Id, [string]$Area, [string]$Setting, $Before, $After, [string]$Status = 'planned', [string]$Note = '') {
+    $changes.Add([pscustomobject]@{ Id = $Id; Area = $Area; Setting = $Setting; Before = [string]$Before; After = [string]$After; Status = $Status; Note = $Note })
+}
+function Set-ChangeStatus([string]$IdPrefix, [string]$Status, [string]$Note = '') {
+    foreach ($c in $changes) { if ($c.Id.StartsWith($IdPrefix) -and $c.Status -eq 'planned') { $c.Status = $Status; if ($Note) { $c.Note = $Note } } }
+}
+function Test-Planned([string]$IdPrefix) {
+    return (@($changes | Where-Object { $_.Id.StartsWith($IdPrefix) -and $_.Status -eq 'planned' }).Count -gt 0)
+}
+
+foreach ($k in $plan.Config.Keys) {
+    $old = if (Test-JsonProp $existingConfig $k) { Get-JsonProp $existingConfig $k } else { 'default' }
+    $st = if ([string]$old -eq [string]$plan.Config[$k]) { 'unchanged' } else { 'planned' }
+    Add-Change "config.$k" 'VRChat config.json' $k $old $plan.Config[$k] $st
+}
+
+if ($vrSettings -and -not $SkipSteamVR) {
     $app = Get-JsonProp $vrSettings "steam.app.$VRChatAppId"
-    $oldPerApp = if (Test-JsonProp $app 'resolutionScale') { "$(Get-JsonProp $app 'resolutionScale')%" } else { '100% (default)' }
-    Write-Host '  SteamVR (VRChat only):'
-    Write-Host ("    Per-app resolution     {0} -> {1}%   (about {2}% total with your global {3}%)" -f
-        $oldPerApp, $plan.VrPerApp, $plan.VrTarget, [math]::Round($plan.GlobalSsPct))
-    $doSteamVR = $true
+    $oldPerApp = if (Test-JsonProp $app 'resolutionScale') { [int](Get-JsonProp $app 'resolutionScale') } else { 100 }
+    $oldTotal = [math]::Round($plan.GlobalSsPct * $oldPerApp / 100)
+    $st = if ($oldPerApp -eq $plan.VrPerApp) { 'unchanged' } else { 'planned' }
+    Add-Change 'steamvr' 'SteamVR (VRChat only)' 'Render resolution' "$oldPerApp% (~$oldTotal% total)" "$($plan.VrPerApp)% (~$($plan.VrTarget)% total)" $st
 }
 
 $vrchatExe = Find-VRChatExe $steamRoot
 $doWindows = $OnWindows -and -not $SkipWindows
+$dxKey = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
 if ($doWindows) {
-    Write-Host '  Windows (your user only):'
-    if ($vrchatExe) { Write-Host '    Run VRChat on the high-performance GPU' }
-    Write-Host '    Game Mode on'
-    Write-Host '    Background "record what happened" capture off'
-} elseif (-not $OnWindows) {
-    Write-Host '  Windows settings: skipped (not running on Windows).'
-} else {
-    Write-Host '  Windows settings: skipped (-SkipWindows).'
+    if ($vrchatExe) {
+        $cur = Get-RegistryValue $dxKey $vrchatExe
+        $before = if ($cur) { $cur } else { 'Let Windows decide' }
+        $st = if ($cur -eq 'GpuPreference=2;') { 'unchanged' } else { 'planned' }
+        Add-Change 'win.gpu' 'Windows' 'Graphics card for VRChat' $before 'High performance' $st
+    }
+    $gm = Get-RegistryValue 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled'
+    if ($gm -eq 0) { Add-Change 'win.gamemode' 'Windows' 'Game Mode' 'Off' 'On' }
+    else { Add-Change 'win.gamemode' 'Windows' 'Game Mode' 'On' 'On' 'unchanged' }
+    $hc = Get-RegistryValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'HistoricalCaptureEnabled'
+    if ($hc -eq 0) { Add-Change 'win.capture' 'Windows' 'Background recording' 'Off' 'Off' 'unchanged' }
+    else { Add-Change 'win.capture' 'Windows' 'Background recording' 'On' 'Off' }
+    $dxCur = Get-RegistryValue $dxKey 'DirectXUserGlobalSettings'
+    if ($dxCur -match 'SwapEffectUpgradeEnable=1') { Add-Change 'win.swap' 'Windows' 'Optimizations for windowed games' 'On' 'On' 'unchanged' }
+    else { Add-Change 'win.swap' 'Windows' 'Optimizations for windowed games' 'Default' 'On' 'planned' 'smoother frame pacing on desktop' }
+    $highPlan = ($hw.PowerPlanGuid -eq $PowerPlans.High) -or ($hw.PowerPlanName -match 'High|Ultimate')
+    if ($hw.PowerPlanGuid -and -not $highPlan) {
+        if ($hw.IsLaptop) { Add-Change 'win.power' 'Windows' 'Power plan' $hw.PowerPlanName $hw.PowerPlanName 'unchanged' 'laptop: switch manually when plugged in' }
+        else { Add-Change 'win.power' 'Windows' 'Power plan' $hw.PowerPlanName 'High performance' }
+    } elseif ($hw.PowerPlanName) {
+        Add-Change 'win.power' 'Windows' 'Power plan' $hw.PowerPlanName $hw.PowerPlanName 'unchanged'
+    }
 }
 
-$report = New-Object System.Collections.Generic.List[string]
-$report.Add('In VRChat > Settings > Graphics:')
-$report.Add("  Anti-Aliasing        $($plan.MsaaDesktop) on desktop, $($plan.MsaaVR) in VR")
-$report.Add("  Mirror Resolution    $($plan.Mirror)")
-$report.Add("  Shadows              $($plan.Shadows)")
-$report.Add('  Level of Detail      High')
-$report.Add('  Particle Limiter     On')
-$report.Add('In VRChat > Settings > Avatars:')
-$report.Add('  Block Poorly Optimized Avatars   Very Poor')
-$report.Add("  Maximum Shown Avatars            $($plan.MaxShown)")
-$report.Add('  Maximum Uncompressed Size        300 MB')
-$report.Add('In the camera menu: set resolution to "Config File" to use the new photo resolution.')
-$report.Add('')
+Write-Title 'Before -> after (all reversible with Restore-VRChat.cmd)'
+foreach ($c in $changes) {
+    $mark = if ($c.Status -eq 'unchanged') { '  (already good)' } else { '' }
+    Write-Host ("  {0,-22} {1,-32} {2} -> {3}{4}" -f $c.Area, $c.Setting, $c.Before, $c.After, $mark)
+}
+
+$manual = New-Object System.Collections.Generic.List[object]
+function Add-Manual([string]$Where, [string]$Setting, [string]$Value) { $manual.Add([pscustomobject]@{ Where = $Where; Setting = $Setting; Value = $Value }) }
+Add-Manual 'VRChat > Graphics' 'Anti-Aliasing' "$($plan.MsaaDesktop) on desktop, $($plan.MsaaVR) in VR"
+Add-Manual 'VRChat > Graphics' 'Mirror Resolution' $plan.Mirror
+Add-Manual 'VRChat > Graphics' 'Shadows' $plan.Shadows
+Add-Manual 'VRChat > Graphics' 'Pixel Light Count' $plan.PixelLights
+Add-Manual 'VRChat > Graphics' 'Level of Detail' 'High'
+Add-Manual 'VRChat > Graphics' 'Particle Limiter' 'On'
+Add-Manual 'VRChat > Avatars' 'Block Poorly Optimized Avatars' $plan.Block
+Add-Manual 'VRChat > Avatars' 'Maximum Shown Avatars' "$($plan.MaxShown)"
+Add-Manual 'VRChat > Avatars' 'Hide Avatars Beyond' $plan.HideBeyond
+Add-Manual 'VRChat > Avatars' 'Maximum Uncompressed Size' $plan.MaxUncompressed
+Add-Manual 'VRChat > Camera' 'Resolution' 'Config File (uses the new photo resolution)'
 if ($plan.IsNvidia) {
-    $report.Add('NVIDIA App > Graphics > Program Settings > VRChat:')
-    $report.Add('  Anisotropic filtering 16x | Texture filtering - Quality: High quality')
-    $report.Add('  Power management mode: Prefer maximum performance | FXAA: Off | Antialiasing - Mode: Application-controlled')
+    $w = 'NVIDIA App > Program Settings > VRChat'
+    Add-Manual $w 'Anisotropic filtering' '16x'
+    Add-Manual $w 'Texture filtering - Quality' 'High quality'
+    Add-Manual $w 'Power management mode' 'Prefer maximum performance'
+    Add-Manual $w 'Shader Cache Size' '10 GB or Unlimited'
+    Add-Manual $w 'Antialiasing - Mode / FXAA' 'Application-controlled / Off'
     if ($plan.Dsr -and $plan.IsRtx) {
-        $report.Add("Sharper desktop image (DLDSR): NVIDIA Control Panel > Manage 3D Settings > DSR - Factors > tick $($plan.Dsr.Factor)x DL,")
-        $report.Add("  then pick $($plan.Dsr.Width)x$($plan.Dsr.Height) as Screen Resolution in VRChat.")
+        Add-Manual 'NVIDIA Control Panel > Manage 3D Settings > Global' 'DSR - Factors' "$($plan.Dsr.Factor)x DL"
+        Add-Manual 'VRChat > Graphics (desktop)' 'Screen Resolution' "$($plan.Dsr.Width)x$($plan.Dsr.Height) (DLDSR)"
     }
 } elseif ($plan.IsAmd) {
-    $report.Add('AMD Software > Gaming > VRChat:')
-    $report.Add('  Anisotropic Filtering 16x | Texture Filtering Quality: High | MLAA: Off')
-    $report.Add('  Radeon Chill, Boost, Enhanced Sync: Off')
+    $w = 'AMD Software > Gaming > VRChat'
+    Add-Manual $w 'Anisotropic Filtering' '16x'
+    Add-Manual $w 'Texture Filtering Quality' 'High'
+    Add-Manual $w 'Morphological AA / Radeon Chill / Boost / Enhanced Sync' 'Off'
     if ($plan.Dsr) {
-        $report.Add("Sharper desktop image: turn on Virtual Super Resolution, then pick about $($plan.Dsr.Width)x$($plan.Dsr.Height) in VRChat.")
+        Add-Manual 'AMD Software > Display' 'Virtual Super Resolution' 'On'
+        Add-Manual 'VRChat > Graphics (desktop)' 'Screen Resolution' "about $($plan.Dsr.Width)x$($plan.Dsr.Height) (VSR)"
     }
-}
-if ($headset.Model) {
-    $report.Add('')
-    if ($plan.Tier -le 2 -and $plan.VrHz -gt 90) {
-        $report.Add("VR: your headset runs at $($plan.VrHz) Hz. If busy instances still stutter, 90 Hz is")
-        $report.Add('  much easier to hold on this GPU, and lets you keep a sharper image.')
-    }
-    if ($headset.Streamer -eq 'Virtual Desktop') { $report.Add('Virtual Desktop: use AV1 or H.264+ and the highest bitrate your Wi-Fi holds.') }
-    if ($headset.Streamer -eq 'Steam Link') { $report.Add('Steam Link: raise the bitrate in Steam Link settings in the headset if you see blocky dark areas.') }
 }
 if ($plan.Launch) {
-    $report.Add('')
-    $report.Add("Steam > VRChat > Properties > Launch Options:  $($plan.Launch)")
-    if ($plan.AffinityNote) { $report.Add("  (--affinity $($plan.AffinityNote); remove it if things get worse)") }
+    $note = if ($plan.AffinityNote) { " (--affinity $($plan.AffinityNote))" } else { '' }
+    Add-Manual 'Steam > VRChat > Properties' 'Launch Options' "$($plan.Launch)$note"
+}
+$vrAdvice = Get-VrAdvice $hw $headset $plan
+
+Write-Title 'Set these yourself (the tool can''t safely change them)'
+$lastWhere = ''
+foreach ($m in $manual) {
+    if ($m.Where -ne $lastWhere) { Write-Host "  $($m.Where):"; $lastWhere = $m.Where }
+    Write-Host ("    {0,-36} {1}" -f $m.Setting, $m.Value)
+}
+if ($vrAdvice.Count -gt 0) {
+    Write-Host '  VR headset and streaming:'
+    foreach ($l in $vrAdvice) { Write-Host "    - $l" }
 }
 
-Write-Title 'Do these yourself (the tool can''t safely change them)'
-foreach ($line in $report) { Write-Host "  $line" }
+$pending = @($changes | Where-Object { $_.Status -eq 'planned' })
 
 if ($ReportOnly) {
+    $reportPath = Join-Path ([System.IO.Path]::GetTempPath()) 'VRChatOptimizer-report.html'
+    New-HtmlReport $reportPath $hw $headset $plan $changes $checks $manual $vrAdvice $false
     Write-Host ''
-    Write-Host 'Report only: nothing was changed.' -ForegroundColor Yellow
+    Write-Host "Report only: nothing was changed. Full report: $reportPath" -ForegroundColor Yellow
+    if ($OnWindows -and -not $NoOpen) { Start-Process $reportPath }
+    return
+}
+
+if ($pending.Count -eq 0) {
+    Write-Host ''
+    Write-Host 'Everything this tool can change is already optimal. See the list above for the rest.' -ForegroundColor Green
     return
 }
 
 if (-not $Yes -and -not $WhatIfPreference) {
     Write-Host ''
-    $answer = Read-Host 'Apply the changes listed above? [Y/n]'
+    $answer = Read-Host "Apply the $($pending.Count) change(s) listed above? [Y/n]"
     if ($answer -and $answer -notmatch '^(y|yes)$') { Write-Host 'Cancelled. Nothing was changed.'; return }
 }
 
@@ -564,48 +890,57 @@ $manifest = New-Manifest
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $backupDir = Join-Path (Get-BackupRoot) $stamp
 
-if ($PSCmdlet.ShouldProcess($configPath, 'Update VRChat config.json')) {
+if ((Test-Planned 'config.') -and $PSCmdlet.ShouldProcess($configPath, 'Update VRChat config.json')) {
     Set-VRChatConfig $manifest $configPath $plan.Config
-    Save-Manifest $manifest $backupDir
+    Set-ChangeStatus 'config.' 'applied'
     Write-Ok 'VRChat config.json updated.'
 }
 
-if ($doSteamVR) {
-    if ((Test-SteamVRRunning)) {
+if (Test-Planned 'steamvr') {
+    if (Test-SteamVRRunning) {
+        Set-ChangeStatus 'steamvr' 'skipped' 'close SteamVR and run again'
         Write-Skip 'SteamVR is running, so its setting was not changed (it would be overwritten). Close SteamVR and run this again.'
     } elseif ($PSCmdlet.ShouldProcess($vrSettingsPath, "Set VRChat per-app resolution to $($plan.VrPerApp)%")) {
         Set-SteamVRResolution $manifest $vrSettingsPath $plan.VrPerApp
-        Save-Manifest $manifest $backupDir
-        Write-Ok "SteamVR per-app resolution for VRChat set to $($plan.VrPerApp)%."
+        Set-ChangeStatus 'steamvr' 'applied'
+        Write-Ok "SteamVR render resolution for VRChat set to $($plan.VrPerApp)%."
     }
 }
 
 if ($doWindows) {
-    if ($vrchatExe -and $PSCmdlet.ShouldProcess($vrchatExe, 'Use high-performance GPU')) {
-        Set-RegistryValueTracked $manifest 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences' $vrchatExe 'GpuPreference=2;' 'String'
-        Save-Manifest $manifest $backupDir
-        Write-Ok 'VRChat set to use the high-performance GPU.'
+    if ((Test-Planned 'win.gpu') -and $PSCmdlet.ShouldProcess($vrchatExe, 'Use high-performance GPU')) {
+        Set-RegistryValueTracked $manifest $dxKey $vrchatExe 'GpuPreference=2;' 'String'
+        Set-ChangeStatus 'win.gpu' 'applied'; Write-Ok 'VRChat set to use the high-performance GPU.'
     }
-    if ($PSCmdlet.ShouldProcess('Game Mode', 'Turn on')) {
+    if ((Test-Planned 'win.gamemode') -and $PSCmdlet.ShouldProcess('Game Mode', 'Turn on')) {
         Set-RegistryValueTracked $manifest 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled' 1 'DWord'
-        Save-Manifest $manifest $backupDir
-        Write-Ok 'Game Mode on.'
+        Set-ChangeStatus 'win.gamemode' 'applied'; Write-Ok 'Game Mode on.'
     }
-    if ($PSCmdlet.ShouldProcess('Background recording', 'Turn off')) {
+    if ((Test-Planned 'win.capture') -and $PSCmdlet.ShouldProcess('Background recording', 'Turn off')) {
         Set-RegistryValueTracked $manifest 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'HistoricalCaptureEnabled' 0 'DWord'
-        Save-Manifest $manifest $backupDir
-        Write-Ok 'Background recording off.'
+        Set-ChangeStatus 'win.capture' 'applied'; Write-Ok 'Background recording off.'
+    }
+    if ((Test-Planned 'win.swap') -and $PSCmdlet.ShouldProcess('Optimizations for windowed games', 'Turn on')) {
+        Set-RegistryValueTracked $manifest $dxKey 'DirectXUserGlobalSettings' (Get-MergedDxSettings (Get-RegistryValue $dxKey 'DirectXUserGlobalSettings')) 'String'
+        Set-ChangeStatus 'win.swap' 'applied'; Write-Ok 'Optimizations for windowed games on.'
+    }
+    if ((Test-Planned 'win.power') -and $PSCmdlet.ShouldProcess('Power plan', 'Switch to High performance')) {
+        Set-PowerPlanTracked $manifest $hw.PowerPlanGuid $PowerPlans.High
+        Set-ChangeStatus 'win.power' 'applied'; Write-Ok 'Power plan set to High performance.'
     }
 }
 
 if (-not $WhatIfPreference) {
     Save-Manifest $manifest $backupDir
-    $report | Set-Content -LiteralPath (Join-Path $backupDir 'recommendations.txt') -Encoding UTF8
+    $reportPath = Join-Path $backupDir 'report.html'
+    New-HtmlReport $reportPath $hw $headset $plan $changes $checks $manual $vrAdvice $true
+    $manual | ForEach-Object { '{0} | {1}: {2}' -f $_.Where, $_.Setting, $_.Value } | Set-Content -LiteralPath (Join-Path $backupDir 'recommendations.txt') -Encoding UTF8
     if ($plan.Launch -and $OnWindows) {
         try { Set-Clipboard -Value $plan.Launch; Write-Ok 'Recommended launch options copied to the clipboard.' } catch { Write-Skip 'Could not use the clipboard.' }
     }
     Write-Host ''
     Write-Host 'Done. Start VRChat to use the new settings.' -ForegroundColor Green
-    Write-Host "Backup saved in $backupDir"
+    Write-Host "Report: $reportPath"
     Write-Host 'To undo everything: double-click Restore-VRChat.cmd (or run this script with -Restore).'
+    if ($OnWindows -and -not $NoOpen) { Start-Process $reportPath }
 }

@@ -20,11 +20,12 @@ Pull requests that add any of the above will be closed.
 **The script**
 
 `scripts/Optimize-VRChat.ps1` is plain PowerShell you can read. It:
-- reads your hardware (GPU, CPU, RAM, monitor) and SteamVR's settings file,
+- reads your hardware (GPU, CPU, RAM, monitor, disks, power plan, running apps) and SteamVR's settings file,
 - writes only documented keys to VRChat's `config.json`,
 - sets `resolutionScale` for VRChat in SteamVR's own settings file (`steamvr.vrsettings`),
   only when SteamVR is closed,
-- sets three per-user Windows values (GPU preference for VRChat.exe, Game Mode, background recording),
+- sets four per-user Windows values (GPU preference for VRChat.exe, Game Mode, background recording,
+  optimizations for windowed games) and, on desktops, switches the power plan with `powercfg`,
 - saves every old value before changing it, and `-Restore` puts them back,
 - supports `-WhatIf` and `-ReportOnly` to preview without changing anything.
 
