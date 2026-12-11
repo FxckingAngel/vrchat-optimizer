@@ -937,7 +937,7 @@ function Set-RegistryValueTracked($Manifest, [string]$Key, [string]$Name, $Value
     New-ItemProperty -Path $Key -Name $Name -Value $Value -PropertyType $Kind -Force | Out-Null
 }
 
-function Get-MergedDxSettings([string]$Current) {
+function Get-MergedDxSettings([string]$Current, [hashtable]$Set = @{ SwapEffectUpgradeEnable = '1' }) {
 
     $pairs = [ordered]@{}
     if ($Current) {
@@ -945,7 +945,7 @@ function Get-MergedDxSettings([string]$Current) {
             if ($part -match '^\s*([^=]+)=(.*)$') { $pairs[$Matches[1].Trim()] = $Matches[2].Trim() }
         }
     }
-    $pairs['SwapEffectUpgradeEnable'] = '1'
+    foreach ($k in $Set.Keys) { $pairs[$k] = $Set[$k] }
     return ((@($pairs.Keys) | ForEach-Object { "$_=$($pairs[$_])" }) -join ';') + ';'
 }
 
@@ -1295,9 +1295,11 @@ $dxKey = 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'
 if ($doWindows) {
     if ($vrchatExe) {
         $cur = Get-RegistryValue $dxKey $vrchatExe
+
+        $script:vrchatDxTarget = Get-MergedDxSettings $cur @{ GpuPreference = '2'; SwapEffectUpgradeEnable = '1' }
         $before = if ($cur) { $cur } else { 'Let Windows decide' }
-        $st = if ($cur -eq 'GpuPreference=2;') { 'unchanged' } else { 'planned' }
-        Add-Change 'win.gpu' 'Windows' 'Graphics card for VRChat' $before 'High performance' $st
+        $st = if ($cur -eq $script:vrchatDxTarget) { 'unchanged' } else { 'planned' }
+        Add-Change 'win.gpu' 'Windows (VRChat.exe only)' 'GPU + windowed-game optimizations' $before 'High performance, optimizations on' $st
     }
 
 }
@@ -1362,6 +1364,7 @@ if ($plan.Launch) {
     $note = if ($plan.AffinityNote) { " (--affinity $($plan.AffinityNote))" } else { '' }
     Add-Manual 'Steam > VRChat > Properties' 'Launch Options' "$($plan.Launch)$note"
 }
+Add-Manual 'Steam > VRChat > Properties > General' 'Enable Steam Overlay while in-game' 'Off if you never use Shift+Tab in VRChat (one less hook in the game; VR dashboard is not affected)'
 $vrAdvice = Get-VrAdvice $hw $headset $plan
 
 Write-Title 'Set these yourself (the tool can''t safely change them)'
@@ -1440,8 +1443,8 @@ if (Test-Planned 'steam.launch') {
 
 if ($doWindows) {
     if ((Test-Planned 'win.gpu') -and $PSCmdlet.ShouldProcess($vrchatExe, 'Use high-performance GPU')) {
-        Set-RegistryValueTracked $manifest $dxKey $vrchatExe 'GpuPreference=2;' 'String'
-        Set-ChangeStatus 'win.gpu' 'applied'; Write-Ok 'VRChat set to use the high-performance GPU.'
+        Set-RegistryValueTracked $manifest $dxKey $vrchatExe $script:vrchatDxTarget 'String'
+        Set-ChangeStatus 'win.gpu' 'applied'; Write-Ok 'VRChat.exe: high-performance GPU and optimizations for windowed games.'
     }
 }
 

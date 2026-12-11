@@ -11,6 +11,10 @@
   through Steam. Never touches the VRChat process.
 - `-Mode Quality`: when VRChat is CPU-limited and the GPU has room, raises VRChat's VR render
   resolution by up to 25% for anti-aliasing, unless video memory is 80%+ full.
+- Windows graphics value for VRChat.exe only now also turns on optimizations for windowed games
+  (flip-model presentation) for VRChat, replacing the old Windows-wide switch.
+- New tip: turn off the Steam overlay for VRChat if you never use it.
+- Fixed a crash in the memory check when SteamVR or background apps are closed (PowerShell 5.1).
 - Intel hybrid CPUs: `--affinity` is no longer set by default, so VRChat can use every core.
 
 ## 3.2.0 (2026-12-11)
