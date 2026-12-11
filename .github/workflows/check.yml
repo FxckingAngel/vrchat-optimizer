@@ -1,0 +1,28 @@
+name: check
+
+on: [push, pull_request]
+
+jobs:
+  script:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: PSScriptAnalyzer
+        shell: powershell
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $all = Invoke-ScriptAnalyzer -Path scripts -Severity Error,Warning -ExcludeRule PSAvoidUsingWriteHost,PSUseApprovedVerbs
+          $all | Format-Table -AutoSize -Wrap
+          if ($all | Where-Object Severity -eq 'Error') { exit 1 }
+      - name: Presets validate, apply and restore (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'vrc'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          foreach ($p in Get-ChildItem presets -Filter *.json) {
+            .\scripts\Apply-VRChatConfig.ps1 -ConfigDir $dir -Preset $p.BaseName
+            if ($LASTEXITCODE) { exit 1 }
+            Get-Content (Join-Path $dir 'config.json') -Raw | ConvertFrom-Json | Out-Null
+            .\scripts\Apply-VRChatConfig.ps1 -ConfigDir $dir -Restore
+          }
+          if (Test-Path (Join-Path $dir 'config.json')) { throw 'Restore did not remove config.json' }

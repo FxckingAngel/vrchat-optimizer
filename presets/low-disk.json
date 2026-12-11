@@ -1,0 +1,8 @@
+{
+  "cache_size": 30,
+  "cache_expiry_delay": 30,
+  "camera_res_width": 1920,
+  "camera_res_height": 1080,
+  "screenshot_res_width": 1920,
+  "screenshot_res_height": 1080
+}
