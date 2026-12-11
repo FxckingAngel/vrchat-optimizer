@@ -1,5 +1,10 @@
 # VRChat Optimizer
 
+[![check](https://github.com/FxckingAngel/vrchat-optimizer/actions/workflows/check.yml/badge.svg)](https://github.com/FxckingAngel/vrchat-optimizer/actions/workflows/check.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6)
+![PowerShell 5.1+](https://img.shields.io/badge/PowerShell-5.1%2B-5391FE)
+
 **One click to make VRChat look smoother and run better on your PC.** It checks your GPU,
 CPU, memory, monitor, disks and VR headset, finds what's holding VRChat back, applies the
 best **official** settings for that hardware, and gives you a before/after report with
