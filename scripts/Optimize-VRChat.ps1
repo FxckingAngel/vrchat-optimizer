@@ -22,6 +22,9 @@ param(
     [Parameter(ParameterSetName = 'Optimize')]
     [switch]$NoOpen,
 
+    [Parameter(ParameterSetName = 'Optimize')]
+    [switch]$NoAutoTune,
+
     [Parameter(ParameterSetName = 'Restore', Mandatory = $true)]
     [switch]$Restore,
 
@@ -389,7 +392,7 @@ function Get-VRChatLogStats([string]$DataDir) {
             if ($errors.ContainsKey($k)) { $errors[$k]++ } else { $errors[$k] = 1 }
         }
         elseif ($l -like '*[Performance Stats]*' -and ($i + 1) -lt $lines.Count -and $lines[$i + 1].StartsWith('{')) {
-            try { $blocks += ($lines[$i + 1] | ConvertFrom-Json) } catch { Write-Verbose 'Skipped a stats block it could not read.' }
+            try { $jb = $lines[$i + 1] | ConvertFrom-Json; if ($jb.PSObject.Properties['stats']) { $blocks += $jb } } catch { Write-Verbose 'Skipped a stats block it could not read.' }
         }
     }
     if ($errors.Count -gt 0) {
@@ -715,6 +718,137 @@ function Get-SupersampleBoost($Hw, $Plan, $Mem, $Vlog) {
     return [pscustomobject]@{ Check = [pscustomobject]@{ Status = 'ok'; Area = 'Supersampling'; Finding = ("VR resolution for VRChat raised {0}% -> {1}% to smooth edges: the GPU has room (GPU {2} ms vs CPU {3} ms per frame)." -f $before, $new, $Vlog.GpuMs, $Vlog.CpuMs); Fix = 'If you see stutter that was not there before, run Restore-VRChat.cmd or use the default mode.' } }
 }
 
+$BusyPlayers = 15
+$TuneSamplesNeeded = 3
+
+function Get-CpuProfileKey([string]$Text) {
+    $get = { param($k) if ($Text -match ('(^|\s)--' + $k + '=(\S+)')) { $Matches[2].ToUpperInvariant() } else { '-' } }
+    return ('pp={0} mtp={1} aff={2}' -f (& $get 'process-priority'), (& $get 'main-thread-priority'), (& $get 'affinity'))
+}
+
+function Get-SessionCpuScores([string]$DataDir, [int]$MaxLogs = 30) {
+
+    $out = @{}
+    $logs = @(Get-ChildItem -LiteralPath $DataDir -Filter 'output_log_*.txt' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First $MaxLogs)
+    foreach ($log in $logs) {
+        try {
+            $fs = [System.IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite')
+            $sr = New-Object System.IO.StreamReader($fs)
+            $text = $sr.ReadToEnd(); $sr.Close()
+        } catch { continue }
+        $lines = $text -split "`r?`n"
+        $launchArgs = @()
+        $samples = @()
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $l = $lines[$i]
+            if ($l -match '\sArg: (--\S+)') { $launchArgs += $Matches[1] }
+            elseif ($l -like '*[Performance Stats]*' -and ($i + 1) -lt $lines.Count -and $lines[$i + 1].StartsWith('{')) {
+                try { $j = $lines[$i + 1] | ConvertFrom-Json } catch { continue }
+                if (-not $j.PSObject.Properties['stats']) { continue }
+                $pc = @($j.stats | Where-Object { $_.name -eq 'player_count' })
+                $cpu = @($j.stats | Where-Object { $_.name -eq 'cpu_frame_time' })
+                if ($pc.Count -and $cpu.Count -and $pc[0].mean -ge $BusyPlayers -and $cpu[0].mean -gt 0) {
+                    $samples += [pscustomobject]@{ Players = [double]$pc[0].mean; CpuMs = [double]$cpu[0].mean * 1000 }
+                }
+            }
+        }
+        if ($samples.Count -eq 0) { continue }
+        $key = Get-CpuProfileKey ($launchArgs -join ' ')
+        if (-not $out.ContainsKey($key)) { $out[$key] = [pscustomobject]@{ N = 0; CpuSum = 0.0; PlayerSum = 0.0; Sessions = 0 } }
+        $e = $out[$key]; $e.Sessions++
+        foreach ($x in $samples) { $e.N++; $e.CpuSum += $x.CpuMs; $e.PlayerSum += $x.Players }
+    }
+    foreach ($k in @($out.Keys)) {
+        $e = $out[$k]
+        $out[$k] = [pscustomobject]@{ N = $e.N; Sessions = $e.Sessions; CpuMs = [math]::Round($e.CpuSum / $e.N, 1); Players = [math]::Round($e.PlayerSum / $e.N, 0)
+
+            Score = [math]::Round(($e.CpuSum / $e.N) / [math]::Max(1, $e.PlayerSum / $e.N) * 10, 2) }
+    }
+    return $out
+}
+
+function Get-AutoTune($Hw, [string]$DataDir) {
+    if ($NoAutoTune) { return $null }
+    $base = '--process-priority=1 --main-thread-priority=1'
+    $cands = @([pscustomobject]@{ Name = 'Standard'; Flags = $base; Why = 'above-normal priority for VRChat and its main thread' })
+    $mask = Get-IntelPCoreMask $Hw
+    if ($mask) { $cands += [pscustomobject]@{ Name = 'P-cores'; Flags = "$base --affinity=$mask"; Why = 'keeps VRChat on the fast Performance cores' } }
+    if ($Hw.CpuName -notmatch 'X3D') { $cands += [pscustomobject]@{ Name = 'High priority'; Flags = '--process-priority=2 --main-thread-priority=2'; Why = 'highest priority VRChat officially allows' } }
+    else { return $null }
+    $scores = Get-SessionCpuScores $DataDir
+    $rows = @()
+    foreach ($c in $cands) {
+        $k = Get-CpuProfileKey $c.Flags
+        $sc = if ($scores.ContainsKey($k)) { $scores[$k] } else { $null }
+        $rows += [pscustomobject]@{ Name = $c.Name; Flags = $c.Flags; Why = $c.Why; N = $(if ($sc) { $sc.N } else { 0 }); Sessions = $(if ($sc) { $sc.Sessions } else { 0 }); CpuMs = $(if ($sc) { $sc.CpuMs } else { 0 }); Players = $(if ($sc) { $sc.Players } else { 0 }); Score = $(if ($sc) { $sc.Score } else { 0 }) }
+    }
+    $before = $scores[(Get-CpuProfileKey '')]
+    $next = $rows | Where-Object { $_.N -lt $TuneSamplesNeeded } | Select-Object -First 1
+    if ($next) {
+        $chosen = $next
+        $reason = if ($next.N -eq 0 -and $next.Name -ne 'Standard') { "testing next: play a busy instance (${BusyPlayers}+ players) for a while" } else { "testing: $($next.N) of $TuneSamplesNeeded busy samples so far" }
+    } else {
+        $best = $rows | Sort-Object Score | Select-Object -First 1
+        $std = $rows[0]
+        if ($best.Name -ne 'Standard' -and $best.Score -lt $std.Score * 0.93) { $chosen = $best; $reason = ("fastest: {0}% less CPU time per frame than Standard" -f [math]::Round((1 - $best.Score / $std.Score) * 100)) }
+        else { $chosen = $std; $reason = 'all tested; the others were not clearly faster, so Standard stays' }
+    }
+    return [pscustomobject]@{ Chosen = $chosen; Reason = $reason; Rows = $rows; Before = $before }
+}
+
+function Set-CpuLaunchFlags([string]$Current, [string]$Wanted, [string]$OurMask) {
+
+    $parts = @(($Current -split '\s+') | Where-Object { $_ })
+    $keep = @()
+    foreach ($p in $parts) {
+        if ($p -match '^--(process-priority|main-thread-priority)=') { continue }
+        if ($OurMask -and $p -ieq "--affinity=$OurMask") { continue }
+        if ($Wanted -match '--affinity=' -and $p -match '^--affinity=') { continue }
+        $keep += $p
+    }
+    return (($keep + @(($Wanted -split '\s+') | Where-Object { $_ })) -join ' ').Trim()
+}
+
+function Write-AutoTune($Tune) {
+    Write-Title 'CPU auto-tune (official launch options, tested on your own sessions)'
+    if ($Tune.Before) { Write-Host ("  {0,-14} {1,5} ms CPU/frame at ~{2} players ({3} busy samples)" -f 'Before (none)', $Tune.Before.CpuMs, $Tune.Before.Players, $Tune.Before.N) }
+    foreach ($r in $Tune.Rows) {
+        $mark = if ($r.Name -eq $Tune.Chosen.Name) { '  <- next launch' } else { '' }
+        if ($r.N -gt 0) { Write-Host ("  {0,-14} {1,5} ms CPU/frame at ~{2} players ({3} busy samples){4}" -f $r.Name, $r.CpuMs, $r.Players, $r.N, $mark) }
+        else { Write-Host ("  {0,-14} not tested yet ({1}){2}" -f $r.Name, $r.Why, $mark) }
+    }
+    Write-Host "  Picked $($Tune.Chosen.Name): $($Tune.Reason)." -ForegroundColor Cyan
+}
+
+function Get-RefreshAdvice([string]$DataDir) {
+
+    $logs = @(Get-ChildItem -LiteralPath $DataDir -Filter 'output_log_*.txt' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 10)
+    $busy = @(); $small = @()
+    foreach ($log in $logs) {
+        try { $fs = [System.IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite'); $sr = New-Object System.IO.StreamReader($fs); $text = $sr.ReadToEnd(); $sr.Close() } catch { continue }
+        $lines = $text -split "`r?`n"
+        for ($i = 0; $i -lt $lines.Count - 1; $i++) {
+            if ($lines[$i] -like '*[Performance Stats]*' -and $lines[$i + 1].StartsWith('{')) {
+                try { $j = $lines[$i + 1] | ConvertFrom-Json } catch { continue }
+                if (-not $j.PSObject.Properties['stats']) { continue }
+                $pc = @($j.stats | Where-Object { $_.name -eq 'player_count' }); $fps = @($j.stats | Where-Object { $_.name -eq 'fps' })
+                if (-not ($pc.Count -and $fps.Count)) { continue }
+                if ($pc[0].mean -ge $BusyPlayers) { $busy += [double]$fps[0].mean } elseif ($pc[0].mean -ge 2) { $small += [double]$fps[0].mean }
+            }
+        }
+    }
+    $pick = {
+        param($list)
+        if ($list.Count -eq 0) { return $null }
+        $f = ($list | Measure-Object -Average).Average
+
+        foreach ($hz in 120, 90, 80, 72) { if ($f -ge $hz * 0.95) { return [pscustomobject]@{ Hz = $hz; Fps = [math]::Round($f); Half = $false } } }
+        foreach ($hz in 120, 90, 80, 72) { if ($f -ge $hz / 2 * 0.95) { return [pscustomobject]@{ Hz = $hz; Fps = [math]::Round($f); Half = $true } } }
+        return [pscustomobject]@{ Hz = 72; Fps = [math]::Round($f); Half = $true }
+    }
+    return [pscustomobject]@{ Busy = (& $pick $busy); Small = (& $pick $small) }
+}
+
 function Get-HealthChecks($Hw, $Plan, $Headset, $Mem, $Vlog) {
     $checks = New-Object System.Collections.Generic.List[object]
     $add = { param($Status, $Area, $Finding, $Fix) $checks.Add([pscustomobject]@{ Status = $Status; Area = $Area; Finding = $Finding; Fix = $Fix }) }
@@ -964,7 +1098,7 @@ function Invoke-Launch {
 
     if ($OnWindows -and -not $SteamPath -and (Get-Process -Name 'VRChat' -ErrorAction SilentlyContinue)) {
         Write-Skip 'VRChat is already running.'
-        return
+        if (-not $NoStart) { return }
     }
 
     $lc = Get-SteamLocalConfigPath $steamRoot
@@ -979,6 +1113,29 @@ function Invoke-Launch {
     } else {
         Write-Skip 'Optimized launch options are not set yet. Close Steam and run Optimize-VRChat.cmd once.'
         $notes++
+    }
+
+    $dd = Get-VRChatDataDir
+    $hwLite = $null
+    if ($HardwareOverride) { $hwLite = Get-Content -LiteralPath $HardwareOverride -Raw | ConvertFrom-Json }
+    elseif ($OnWindows) {
+        $cpu = Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cpu) { $hwLite = [pscustomobject]@{ CpuName = [string]$cpu.Name; CpuCores = [int]$cpu.NumberOfCores; CpuThreads = [int]$cpu.NumberOfLogicalProcessors } }
+    }
+    if ($hwLite) {
+        $tune = Get-AutoTune $hwLite $dd
+        if ($tune) {
+            $active = Get-CpuProfileKey ([string]$cur)
+            $want = Get-CpuProfileKey $tune.Chosen.Flags
+            if ($cur -and $active -ne $want) { Write-Skip "Auto-tune wants to try '$($tune.Chosen.Name)' next ($($tune.Reason)). Close Steam and run Optimize-VRChat.cmd to switch." ; $notes++ }
+            elseif ($cur) { Write-Ok "CPU profile: $($tune.Chosen.Name) ($($tune.Reason))" }
+        }
+    }
+    $ra = Get-RefreshAdvice $dd
+    foreach ($kv in @(@('Busy instances', $ra.Busy), @('Small instances', $ra.Small))) {
+        $a = $kv[1]; if (-not $a) { continue }
+        $how = if ($a.Half) { "half rate $([int]($a.Hz / 2)) FPS with frame smoothing" } else { 'full rate' }
+        Write-Ok ("{0}: VRChat runs ~{1} FPS here -> headset at {2} Hz ({3})" -f $kv[0], $a.Fps, $a.Hz, $how)
     }
 
     $vlog = Get-VRChatLogStats (Get-VRChatDataDir)
@@ -1239,6 +1396,11 @@ $checks = Get-HealthChecks $hw $plan $headset $mem $vlog
 
 $aa = Get-SupersampleBoost $hw $plan $mem $vlog
 if ($aa) { $checks.Add($aa.Check) }
+$tune = Get-AutoTune $hw $dataDir
+if ($tune) {
+    $fpsFlag = @(($plan.Launch -split '\s+') | Where-Object { $_ -match '^--fps=' })
+    $plan.Launch = ((@($fpsFlag) + @($tune.Chosen.Flags)) -join ' ').Trim()
+}
 if ($vlog -and $vlog.Samples -gt 0) {
     Write-Title "VRChat's own numbers (from its log)"
     Write-Item 'Busy instances' ("~{0} players, {1} visible" -f $vlog.Players, $vlog.Visible)
@@ -1246,6 +1408,7 @@ if ($vlog -and $vlog.Samples -gt 0) {
     Write-Item 'Frame time' ("CPU {0} ms, GPU {1} ms" -f $vlog.CpuMs, $vlog.GpuMs)
     Write-Item 'Settings seen' ("Graphics {0}, anti-aliasing {1}" -f $vlog.GraphicsQuality, $vlog.Antialiasing)
 }
+if ($tune) { Write-AutoTune $tune }
 if ($mem) {
     Write-Title 'Memory right now'
     Write-Item 'RAM free' ("{0} of {1} GB (programs have asked for {2} GB)" -f $mem.AvailableGB, $mem.TotalGB, $mem.CommittedGB)
@@ -1312,6 +1475,7 @@ if ($localCfg -and $plan.Launch) {
     if ($blk) {
         $curLaunch = if ($blk.Launch -ge 0) { Get-VdfValue $lcLines[$blk.Launch] } else { '' }
         $launchTarget = Merge-LaunchOptions $curLaunch $plan.Launch
+        if ($tune) { $launchTarget = Set-CpuLaunchFlags $launchTarget $tune.Chosen.Flags (Get-IntelPCoreMask $hw) }
         $beforeText = if ($curLaunch) { $curLaunch } else { '(none)' }
         $st = if ($launchTarget -eq $curLaunch.Trim()) { 'unchanged' } else { 'planned' }
         Add-Change 'steam.launch' 'Steam (VRChat only)' 'VRChat launch options' $beforeText $launchTarget $st 'official VRChat flags'

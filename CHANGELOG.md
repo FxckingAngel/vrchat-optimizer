@@ -2,6 +2,11 @@
 
 ## 3.3.0 (2026-12-11)
 
+- CPU auto-tune: tests VRChat's official CPU launch options (Standard, P-cores on Intel hybrid,
+  High priority) one per session, scores them from VRChat's log, keeps the fastest. `-NoAutoTune`.
+- Launcher shows the CPU profile and which headset refresh rate VRChat holds in busy and small
+  instances (from your recent sessions).
+
 - VRChat only: the optimizer no longer changes the power plan, Game Mode, background recording or
   windowed-game optimizations, and no longer closes other apps (`Free-Memory.cmd` removed).
   Restore still undoes those changes from older backups.

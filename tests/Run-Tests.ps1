@@ -67,5 +67,35 @@ $out = & $script -Launch -NoStart -ConfigDir $cfg -SteamPath $steam -HardwareOve
 if ($out -notmatch '\[ok\] Launch options: --fps=120') { throw "launcher did not see launch options: $out" }
 & $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk | Out-Null
 
+function New-FakeLog([string]$Name, [string]$LaunchArgs, [double]$Players, [double]$CpuMs, [int]$Count) {
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($a in ($LaunchArgs -split ' ' | Where-Object { $_ })) { [void]$sb.AppendLine("2026.12.11 16:18:35 Debug      -  Arg: $a") }
+    for ($n = 0; $n -lt $Count; $n++) {
+        [void]$sb.AppendLine('2026.12.11 16:20:09 Debug      -  [Performance Stats]')
+        [void]$sb.AppendLine(('{{"runningTime": 90, "stats": [{{"name": "fps", "mean": {0}, "min": 30, "max": 90}}, {{"name": "player_count", "mean": {1}, "min": {1}, "max": {1}}}, {{"name": "cpu_frame_time", "mean": {2}, "min": 0.01, "max": 0.05}}]}}' -f [math]::Round(1000 / $CpuMs), $Players, ($CpuMs / 1000)))
+    }
+    [System.IO.File]::WriteAllText((Join-Path $cfg $Name), $sb.ToString())
+}
+$std = '--fps=120 --process-priority=1 --main-thread-priority=1'
+New-FakeLog 'output_log_2026-12-12_10-00-00.txt' $std 40 17.0 3
+& $script @common -Yes -SkipWindows | Out-Null
+$lcNow = [System.IO.File]::ReadAllText($lc)
+if ($lcNow -notmatch '"LaunchOptions"\s+"--fps=120 --process-priority=1 --main-thread-priority=1 --affinity=FFF"') { throw "auto-tune did not move on to P-cores: $lcNow" }
+& $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk | Out-Null
+New-FakeLog 'output_log_2026-12-12_11-00-00.txt' "$std --affinity=FFF" 40 14.0 3
+New-FakeLog 'output_log_2026-12-12_12-00-00.txt' '--fps=120 --process-priority=2 --main-thread-priority=2' 40 16.5 3
+$out = & $script @common -Yes -SkipWindows 6>&1 | Out-String
+if ($out -notmatch 'Picked P-cores: fastest') { throw "auto-tune did not keep the fastest profile: $out" }
+$lcNow = [System.IO.File]::ReadAllText($lc)
+if ($lcNow -notmatch '--affinity=FFF"') { throw 'P-core profile not written' }
+$l = & $script -Launch -NoStart -ConfigDir $cfg -SteamPath $steam -HardwareOverride (Join-Path $PSScriptRoot 'hardware-rtx5060.json') 6>&1 | Out-String
+if ($l -notmatch 'CPU profile: P-cores') { throw "launcher did not show the CPU profile: $l" }
+if ($l -notmatch 'Busy instances: VRChat runs ~\d+ FPS here -> headset at \d+ Hz') { throw "launcher gave no refresh advice: $l" }
+& $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk | Out-Null
+if ([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($lc)) -ne [Convert]::ToBase64String($beforeLcBytes)) { throw 'localconfig.vdf not restored after auto-tune' }
+& $script @common -Yes -SkipWindows -NoAutoTune | Out-Null
+if ([System.IO.File]::ReadAllText($lc) -match 'affinity') { throw '-NoAutoTune still changed CPU flags' }
+& $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk | Out-Null
+
 Remove-Item -Recurse -Force $root
 Write-Host 'ALL TESTS PASSED' -ForegroundColor Green

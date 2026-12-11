@@ -23,6 +23,14 @@ Easy Anti-Cheat, so using this can't get your account banned. See [SAFETY.md](SA
 (optimized launch options in place, anti-aliasing on, enough free RAM), then starts VRChat
 through Steam. It never touches the VRChat process, so EAC sees a normal launch.
 
+**CPU auto-tune.** In busy instances VRChat is limited by its main CPU thread, and no outside
+tool can make it use more cores. What *can* be tuned are VRChat's official CPU launch options:
+priority, main-thread priority and (on Intel hybrid CPUs) staying on the Performance cores. The
+optimizer tests one of these per play session, scores each from VRChat's own log (CPU time per
+frame at the same crowd size), and keeps the fastest. `Launch-VRChat.cmd` shows the scores and
+which headset refresh rate VRChat actually holds in busy and small instances. `-NoAutoTune`
+keeps the options fixed.
+
 **VRChat only.** The tool changes VRChat's settings and nothing else: no power plan, no
 Windows-wide tweaks, and it never closes or changes your other apps. It tells you about them
 in the report, and what to do is up to you.
