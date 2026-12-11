@@ -270,10 +270,16 @@ $KeepProcesses = @('VRChat', 'vrserver', 'vrcompositor', 'vrmonitor', 'vrwebhelp
 function Get-AppMemory {
     $rows = @()
     foreach ($g in (Get-Process -ErrorAction SilentlyContinue | Group-Object ProcessName)) {
-        $priv = ($g.Group | Measure-Object PrivateMemorySize64 -Sum).Sum
+        $priv = (Get-Total $g.Group 'PrivateMemorySize64')
         $rows += [pscustomobject]@{ Name = $g.Name; Count = $g.Count; PrivateMB = [int]($priv / 1MB) }
     }
     return ($rows | Sort-Object PrivateMB -Descending)
+}
+
+function Get-Total($Items, [string]$Prop, [switch]$Max) {
+    $r = 0.0
+    foreach ($i in @($Items)) { if ($null -eq $i) { continue }; $v = [double]$i.$Prop; if ($Max) { if ($v -gt $r) { $r = $v } } else { $r += $v } }
+    return $r
 }
 
 function Get-MemorySnapshot {
@@ -301,13 +307,13 @@ function Get-MemorySnapshot {
     } catch { Write-Verbose "Memory counters unavailable: $($_.Exception.Message)" }
     try {
         $g = Get-Counter -Counter '\GPU Adapter Memory(*)\Dedicated Usage', '\GPU Adapter Memory(*)\Shared Usage' -ErrorAction Stop
-        $ded = ($g.CounterSamples | Where-Object { $_.Path -like '*dedicated usage' } | Measure-Object CookedValue -Maximum).Maximum
-        $sha = ($g.CounterSamples | Where-Object { $_.Path -like '*shared usage' } | Measure-Object CookedValue -Maximum).Maximum
+        $ded = (Get-Total ($g.CounterSamples | Where-Object { $_.Path -like '*dedicated usage' }) 'CookedValue' -Max)
+        $sha = (Get-Total ($g.CounterSamples | Where-Object { $_.Path -like '*shared usage' }) 'CookedValue' -Max)
         $snap.VramUsedGB = [math]::Round($ded / 1GB, 1); $snap.VramSharedGB = [math]::Round($sha / 1GB, 1)
     } catch { Write-Verbose "GPU memory counters unavailable: $($_.Exception.Message)" }
     $pf = @(Get-CimInstance -ClassName Win32_PageFileUsage -ErrorAction SilentlyContinue)
     if ($pf.Count -gt 0) {
-        $snap.PageFileGB = [int](($pf | Measure-Object AllocatedBaseSize -Sum).Sum / 1024)
+        $snap.PageFileGB = [int]((Get-Total $pf 'AllocatedBaseSize') / 1024)
         $snap.PageFileOn = ($pf | ForEach-Object { $_.Name.Substring(0, 2) }) -join ', '
     }
     if ($cs) { $snap.PageFileAuto = [bool]$cs.AutomaticManagedPagefile }
@@ -320,7 +326,7 @@ function Get-MemorySnapshot {
         try { $snap.VRChatUptimeH = [math]::Round(((Get-Date) - $vp.StartTime).TotalHours, 1) } catch { Write-Verbose 'No start time.' }
     }
     $null = $vrc
-    $snap.SteamVRMB = [int](($apps | Where-Object { $_.Name -in @('vrserver', 'vrcompositor', 'vrmonitor', 'vrwebhelper', 'vrdashboard', 'steamtours') } | Measure-Object PrivateMB -Sum).Sum)
+    $snap.SteamVRMB = [int](Get-Total ($apps | Where-Object { $_.Name -in @('vrserver', 'vrcompositor', 'vrmonitor', 'vrwebhelper', 'vrdashboard', 'steamtours') }) 'PrivateMB')
     $hungry = @()
     foreach ($a in $apps) {
         if ($a.PrivateMB -lt 300) { break }
@@ -329,7 +335,7 @@ function Get-MemorySnapshot {
         $hungry += [pscustomobject]@{ Name = $a.Name; Count = $a.Count; PrivateMB = $a.PrivateMB; Tip = $tip }
     }
     $snap.Apps = $hungry
-    $snap.FreeableMB = [int](($hungry | Where-Object { $_.Name -notmatch '^Discord' } | Measure-Object PrivateMB -Sum).Sum)
+    $snap.FreeableMB = [int](Get-Total ($hungry | Where-Object { $_.Name -notmatch '^Discord' }) 'PrivateMB')
     return [pscustomobject]$snap
 }
 
