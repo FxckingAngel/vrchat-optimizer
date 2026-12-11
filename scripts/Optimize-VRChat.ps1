@@ -116,6 +116,12 @@ function Find-VRChatExe([string]$SteamRoot) {
     return $null
 }
 
+function Test-SteamVRRunning {
+
+    if ($SteamPath -or -not $OnWindows) { return $false }
+    return [bool](Get-Process -Name 'vrserver', 'vrmonitor' -ErrorAction SilentlyContinue)
+}
+
 function Get-GpuInfo {
     $gpus = @()
     $classKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
@@ -367,7 +373,7 @@ function Invoke-Restore {
     }
 
     $partial = $false
-    if ($m.SteamVR -and $OnWindows -and (Get-Process -Name 'vrserver', 'vrmonitor' -ErrorAction SilentlyContinue)) {
+    if ($m.SteamVR -and (Test-SteamVRRunning)) {
         Write-Skip 'SteamVR is running. Close SteamVR and run -Restore again to restore its setting.'
         $partial = $true
     } elseif ($m.SteamVR) {
@@ -565,7 +571,7 @@ if ($PSCmdlet.ShouldProcess($configPath, 'Update VRChat config.json')) {
 }
 
 if ($doSteamVR) {
-    if ($OnWindows -and (Get-Process -Name 'vrserver', 'vrmonitor' -ErrorAction SilentlyContinue)) {
+    if ((Test-SteamVRRunning)) {
         Write-Skip 'SteamVR is running, so its setting was not changed (it would be overwritten). Close SteamVR and run this again.'
     } elseif ($PSCmdlet.ShouldProcess($vrSettingsPath, "Set VRChat per-app resolution to $($plan.VrPerApp)%")) {
         Set-SteamVRResolution $manifest $vrSettingsPath $plan.VrPerApp
