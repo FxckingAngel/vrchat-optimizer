@@ -22,3 +22,18 @@
   resolution or MSAA.
 - **Desktop:** NVIDIA App / Adrenalin performance overlay. GPU usage under ~90% with low FPS
   means you're CPU-limited.
+
+## When VRChat itself is the limit
+
+The optimizer reads VRChat's own performance log. If it says **CPU-limited**, each frame waits on
+one CPU thread that runs every visible avatar's bones, physics and animators. That's how VRChat
+works today, and no setting outside the game removes it. In that situation:
+
+- Lowering graphics or resolution doesn't raise FPS, so keep detail high.
+- Turn on **Use Impostor as Fallback** (Settings > Avatars) so blocked avatars look like
+  themselves at low cost.
+- Use the launch options it suggests (above-normal priority; on Intel 12th-14th gen, `--affinity`
+  to keep VRChat on the Performance cores).
+- Free RAM before playing, and restart VRChat after a few hours of world hopping.
+- Hardware that helps most: dual-channel memory, then a CPU with more cache (AMD X3D chips are the
+  strongest for VRChat).

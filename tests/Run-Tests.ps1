@@ -4,6 +4,7 @@ $cfg = Join-Path $root 'cfg'; $steam = Join-Path $root 'steam'; $bk = Join-Path 
 New-Item -ItemType Directory -Path $cfg, (Join-Path $steam 'config'), $bk | Out-Null
 $vr = Join-Path $steam 'config/steamvr.vrsettings'
 Copy-Item (Join-Path $PSScriptRoot 'steamvr.sample.vrsettings') $vr
+Copy-Item (Join-Path $PSScriptRoot 'output_log_sample.txt') (Join-Path $cfg 'output_log_2026-12-11_14-16-50.txt')
 '{"disableRichPresence": true, "cache_size": 500}' | Set-Content (Join-Path $cfg 'config.json')
 $beforeCfg = Get-Content (Join-Path $cfg 'config.json') -Raw | ConvertFrom-Json | ConvertTo-Json -Compress
 $beforeVr = Get-Content $vr -Raw | ConvertFrom-Json | ConvertTo-Json -Compress -Depth 10

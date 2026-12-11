@@ -43,7 +43,7 @@ trap {
     exit 1
 }
 
-$ToolVersion = '3.1.0'
+$ToolVersion = '3.2.0'
 $VRChatAppId = '438100'
 $OnWindows = ($env:OS -eq 'Windows_NT')
 $PowerPlans = @{
@@ -220,6 +220,7 @@ function Get-Hardware([string]$CacheDir) {
         GpuDriverDays  = if ($gpu) { $gpu.DriverDays } else { -1 }
         CpuName        = if ($cpu) { $cpu.Name.Trim() } else { 'Unknown' }
         CpuThreads     = if ($cpu) { $cpu.NumberOfLogicalProcessors } else { 0 }
+        CpuCores       = if ($cpu) { $cpu.NumberOfCores } else { 0 }
         RamGB          = if ($cs) { [math]::Round([double]$cs.TotalPhysicalMemory / 1GB) } else { 0 }
         RamSticks      = $sticks.Count
         RamSpeed       = $ramSpeed
@@ -279,7 +280,7 @@ function Get-MemorySnapshot {
     $snap = [ordered]@{
         TotalGB = 0.0; AvailableGB = 0.0; CommittedGB = 0.0; CommitLimitGB = 0.0; PagesInPerSec = 0
         PageFileGB = 0; PageFileAuto = $false; PageFileOn = ''; VramUsedGB = 0.0; VramSharedGB = 0.0
-        VRChatPrivateGB = 0.0; VRChatWorkingGB = 0.0; SteamVRMB = 0; Apps = @(); FreeableMB = 0
+        VRChatPrivateGB = 0.0; VRChatWorkingGB = 0.0; VRChatUptimeH = 0.0; SteamVRMB = 0; Apps = @(); FreeableMB = 0
     }
     if ($os) {
         $snap.TotalGB = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
@@ -311,7 +312,10 @@ function Get-MemorySnapshot {
     $apps = @(Get-AppMemory)
     $vrc = $apps | Where-Object { $_.Name -eq 'VRChat' } | Select-Object -First 1
     $vp = Get-Process -Name 'VRChat' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($vp) { $snap.VRChatPrivateGB = [math]::Round($vp.PrivateMemorySize64 / 1GB, 1); $snap.VRChatWorkingGB = [math]::Round($vp.WorkingSet64 / 1GB, 1) }
+    if ($vp) {
+        $snap.VRChatPrivateGB = [math]::Round($vp.PrivateMemorySize64 / 1GB, 1); $snap.VRChatWorkingGB = [math]::Round($vp.WorkingSet64 / 1GB, 1)
+        try { $snap.VRChatUptimeH = [math]::Round(((Get-Date) - $vp.StartTime).TotalHours, 1) } catch { Write-Verbose 'No start time.' }
+    }
     $null = $vrc
     $snap.SteamVRMB = [int](($apps | Where-Object { $_.Name -in @('vrserver', 'vrcompositor', 'vrmonitor', 'vrwebhelper', 'vrdashboard', 'steamtours') } | Measure-Object PrivateMB -Sum).Sum)
     $hungry = @()
@@ -374,6 +378,76 @@ function Get-FreeDiskGB([string]$Path) {
         $root = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($Path))
         return [math]::Floor((New-Object System.IO.DriveInfo($root)).AvailableFreeSpace / 1GB)
     } catch { return 0 }
+}
+
+function Get-VRChatLogStats([string]$DataDir) {
+    $log = Get-ChildItem -LiteralPath $DataDir -Filter 'output_log_*.txt' -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $log) { return $null }
+    $lines = @(Get-Content -LiteralPath $log.FullName -Tail 300000 -ErrorAction SilentlyContinue)
+    $r = [ordered]@{
+        File = $log.Name; Antialiasing = ''; GraphicsQuality = ''; Samples = 0
+        FpsMean = 0.0; FpsMin = 0.0; CpuMs = 0.0; GpuMs = 0.0; Players = 0.0; Visible = 0.0
+        Fallback = 0.0; Impostors = 0.0; MaxFreezeMs = 0.0; WorldLoadSec = 0.0; ErrorLines = 0; TopError = ''
+    }
+    $blocks = @()
+    $errors = @{}
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $l = $lines[$i]
+        if ($l -match '\[SettingsManager\] Antialiasing set to: (\S+)') { $r.Antialiasing = $Matches[1] }
+        elseif ($l -match '\[SettingsManager\] Graphics Quality set to: (\S+)') { $r.GraphicsQuality = $Matches[1] }
+        elseif ($l -match 'World loading took ([\d,\.]+)ms') { $r.WorldLoadSec = [math]::Max($r.WorldLoadSec, [double]($Matches[1] -replace ',', '') / 1000) }
+        elseif ($l -match '^\S+ \S+ Error\s+-\s+(.{0,60})') {
+            $r.ErrorLines++
+            $k = $Matches[1] -replace '\d+', '#'
+            if ($errors.ContainsKey($k)) { $errors[$k]++ } else { $errors[$k] = 1 }
+        }
+        elseif ($l -like '*[Performance Stats]*' -and ($i + 1) -lt $lines.Count -and $lines[$i + 1].StartsWith('{')) {
+            try { $blocks += ($lines[$i + 1] | ConvertFrom-Json) } catch { Write-Verbose 'Skipped a stats block it could not read.' }
+        }
+    }
+    if ($errors.Count -gt 0) {
+        $top = $errors.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1
+        $r.TopError = "$($top.Value)x $($top.Key)"
+    }
+    if ($blocks.Count -gt 0) {
+        $get = { param($b, $name) $x = @($b.stats | Where-Object { $_.name -eq $name }); if ($x.Count) { $x[0] } else { $null } }
+        $busy = @($blocks | Where-Object { $pc = & $get $_ 'player_count'; $pc -and $pc.mean -ge 5 })
+        if ($busy.Count -eq 0) { $busy = @($blocks[-1]) }
+        $acc = @{}
+        foreach ($b in $busy) {
+            foreach ($n in 'fps', 'cpu_frame_time', 'gpu_frame_time', 'player_count', 'visible_player_count', 'avatar_kind_Performance', 'avatar_kind_Impostor', 'input_latency') {
+                $st = & $get $b $n
+                if ($st) {
+                    if (-not $acc.ContainsKey($n)) { $acc[$n] = @() }
+                    $acc[$n] += $st
+                }
+            }
+        }
+        $avg = { param($n, $f) if ($acc.ContainsKey($n)) { ($acc[$n] | Measure-Object -Property $f -Average).Average } else { 0 } }
+        $r.Samples = $busy.Count
+        $r.FpsMean = [math]::Round((& $avg 'fps' 'mean'), 0)
+        $r.FpsMin = [math]::Round((& $avg 'fps' 'min'), 1)
+        $r.CpuMs = [math]::Round((& $avg 'cpu_frame_time' 'mean') * 1000, 1)
+        $r.GpuMs = [math]::Round((& $avg 'gpu_frame_time' 'mean') * 1000, 1)
+        $r.Players = [math]::Round((& $avg 'player_count' 'mean'), 0)
+        $r.Visible = [math]::Round((& $avg 'visible_player_count' 'mean'), 0)
+        $r.Fallback = [math]::Round((& $avg 'avatar_kind_Performance' 'mean'), 0)
+        $r.Impostors = [math]::Round((& $avg 'avatar_kind_Impostor' 'mean'), 0)
+        if ($acc.ContainsKey('input_latency')) { $r.MaxFreezeMs = [math]::Round(($acc['input_latency'] | Measure-Object -Property max -Maximum).Maximum, 0) }
+    }
+    return [pscustomobject]$r
+}
+
+function Get-IntelPCoreMask($Hw) {
+
+    if ($Hw.CpuName -notmatch 'Intel.*i[3579]-1[234]\d{3}') { return $null }
+    $cores = 0
+    if ($Hw.PSObject.Properties['CpuCores']) { $cores = [int]$Hw.CpuCores }
+    $threads = [int]$Hw.CpuThreads
+    if ($cores -le 0 -or $threads -le $cores -or $threads -eq 2 * $cores) { return $null }
+    $pThreads = 2 * ($threads - $cores)
+    return ('{0:X}' -f ([int64][math]::Pow(2, $pThreads) - 1))
 }
 
 function Get-GpuTier([string]$Name, [int]$VramGB) {
@@ -498,7 +572,11 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
     $launch = @()
     if ($Hw.ScreenHz -gt 90) { $launch += "--fps=$($Hw.ScreenHz)" }
     $affinityNote = $null
-    if ($Hw.CpuName -match '(7950X3D|9950X3D)') { $launch += '--affinity=FFFF'; $affinityNote = 'keeps VRChat on the 3D V-Cache cores' }
+    $pMask = Get-IntelPCoreMask $Hw
+    $launch += '--process-priority=1'
+    $launch += '--main-thread-priority=1'
+    if ($pMask) { $launch += "--affinity=$pMask"; $affinityNote = 'keeps VRChat on the Performance cores, so Windows can''t move it to the slower E-cores when the VRChat window isn''t focused (common in VR)' }
+    elseif ($Hw.CpuName -match '(7950X3D|9950X3D)') { $launch += '--affinity=FFFF'; $affinityNote = 'keeps VRChat on the 3D V-Cache cores' }
     elseif ($Hw.CpuName -match '(7900X3D|9900X3D)') { $launch += '--affinity=FFF'; $affinityNote = 'keeps VRChat on the 3D V-Cache cores' }
 
     return [pscustomobject]@{
@@ -513,7 +591,7 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
     }
 }
 
-function Get-HealthChecks($Hw, $Plan, $Headset, $Mem) {
+function Get-HealthChecks($Hw, $Plan, $Headset, $Mem, $Vlog) {
     $checks = New-Object System.Collections.Generic.List[object]
     $add = { param($Status, $Area, $Finding, $Fix) $checks.Add([pscustomobject]@{ Status = $Status; Area = $Area; Finding = $Finding; Fix = $Fix }) }
 
@@ -535,6 +613,37 @@ function Get-HealthChecks($Hw, $Plan, $Headset, $Mem) {
         & $add 'info' 'Memory size' "$($Hw.RamGB) GB RAM." 'Fine for most instances. 32 GB helps in large events with many avatars.'
     } elseif ($Hw.RamGB -ge 32) {
         & $add 'ok' 'Memory size' "$($Hw.RamGB) GB RAM." ''
+    }
+
+    if ($Vlog) {
+        if ($Vlog.Antialiasing -eq 'disabled') {
+            & $add 'warn' 'Anti-aliasing' 'Anti-aliasing is OFF in VRChat right now. That is why edges look jagged.' "VRChat > Settings > Graphics > Anti-Aliasing: $($Plan.MsaaVR) (or x8 on desktop). Your GPU has room for it."
+        } elseif ($Vlog.Antialiasing) {
+            & $add 'ok' 'Anti-aliasing' "VRChat anti-aliasing: $($Vlog.Antialiasing)." ''
+        }
+        if ($Vlog.Samples -gt 0 -and $Vlog.CpuMs -gt 0) {
+            $budget = [math]::Round(1000 / [math]::Max(60, $Plan.VrHz), 1)
+            if ($Vlog.GpuMs -lt $Vlog.CpuMs * 0.6) {
+                & $add 'warn' 'Bottleneck' ("VRChat is CPU-limited: in busy instances (~{0} players) each frame takes {1} ms on the CPU but only {2} ms on the GPU. Average {3} FPS, lowest {4}." -f $Vlog.Players, $Vlog.CpuMs, $Vlog.GpuMs, $Vlog.FpsMean, $Vlog.FpsMin) "This is VRChat itself: other players' avatars (bones, physics, animators) run on one CPU thread. Lowering graphics won't help, and your GPU has room to spare, so keep detail high. In instances that busy, about $([int](1000 / [math]::Max($Vlog.CpuMs, 1))) FPS is the ceiling for this CPU (a $($Plan.VrHz) Hz headset wants $budget ms per frame). What helps: the impostor setting, the launch options, free RAM, and a second RAM stick."
+            } else {
+                & $add 'info' 'Bottleneck' ("GPU and CPU are both busy: CPU {0} ms, GPU {1} ms per frame, average {2} FPS." -f $Vlog.CpuMs, $Vlog.GpuMs, $Vlog.FpsMean) 'Here resolution and MSAA do cost frames; -Mode Performance trades some detail for FPS.'
+            }
+        }
+        if ($Vlog.Fallback -ge 5 -and $Vlog.Impostors -lt 1) {
+            & $add 'warn' 'Blocked avatars' ("About {0} avatars per busy instance are hidden behind fallbacks by your performance blocking." -f $Vlog.Fallback) 'VRChat > Settings > Avatars: turn on "Use Impostor as Fallback". Blocked avatars then show as a lightweight copy of the real avatar instead of a fallback, which looks much better and stays cheap.'
+        }
+        if ($Vlog.MaxFreezeMs -ge 500) {
+            & $add 'info' 'Freezes' ("Longest freeze in the log: {0:n0} ms." -f $Vlog.MaxFreezeMs) 'Usually an avatar or world loading. Free RAM and a bigger cache shorten these; they can''t be removed completely.'
+        }
+        if ($Vlog.WorldLoadSec -ge 15) {
+            & $add 'info' 'World loading' ("Slowest world load: {0:n0} s." -f $Vlog.WorldLoadSec) 'Loading is CPU and disk work. Free RAM helps; a world already in the cache loads faster.'
+        }
+        if ($Vlog.ErrorLines -ge 1000) {
+            & $add 'info' 'World errors' ("{0:n0} error lines in this session's log; most common: {1}." -f $Vlog.ErrorLines, $Vlog.TopError) 'This comes from a world''s or prop''s scripts, not your PC. Constant errors cost CPU time in that world; there is no setting for it.'
+        }
+    }
+    if ($Mem -and $Mem.VRChatPrivateGB -ge 8 -and $Mem.VRChatUptimeH -ge 2) {
+        & $add 'info' 'Long session' ("VRChat has run {0:n1} h and holds {1} GB." -f $Mem.VRChatUptimeH, $Mem.VRChatPrivateGB) 'VRChat''s memory grows across world hops. Restarting it every few hours clears that out.'
     }
 
     if ($Mem) {
@@ -603,7 +712,10 @@ function Get-HealthChecks($Hw, $Plan, $Headset, $Mem) {
         & $add 'info' 'Background apps' ('Running: ' + ($apps -join ', ') + '.') 'These use CPU or GPU time. Close the ones you don''t need before VR sessions (OBS is fine if you stream).'
     }
 
-    if ($Headset.Model -and $Plan.VrHz -gt $Plan.VrHzRec) {
+    $cpuBoundVr = ($Vlog -and $Vlog.Samples -gt 0 -and $Vlog.CpuMs -gt 11.1)
+    if ($Headset.Model -and $cpuBoundVr -and $Plan.VrHz -ge 120) {
+        & $add 'info' 'Headset refresh' "Headset runs at $($Plan.VrHz) Hz." "In busy instances your headset falls back to half rate ($([int]($Plan.VrHz / 2)) FPS with motion smoothing), which matches what the CPU can do there. That's a good setting for you; 90 Hz would fall back to 45."
+    } elseif ($Headset.Model -and -not $cpuBoundVr -and $Plan.VrHz -gt $Plan.VrHzRec) {
         & $add 'info' 'Headset refresh' "Headset runs at $($Plan.VrHz) Hz." "On this PC, $($Plan.VrHzRec) Hz is much easier to hold in VRChat and lets you keep a sharper image. Change it in the headset's streaming app or SteamVR."
     }
     return , $checks
@@ -785,7 +897,7 @@ function Invoke-Restore {
 
 function ConvertTo-HtmlText($Text) { return [System.Net.WebUtility]::HtmlEncode([string]$Text) }
 
-function New-HtmlReport([string]$Path, $Hw, $Headset, $Plan, $Changes, $Checks, $Manual, $VrAdvice, [bool]$Applied, $Mem) {
+function New-HtmlReport([string]$Path, $Hw, $Headset, $Plan, $Changes, $Checks, $Manual, $VrAdvice, [bool]$Applied, $Mem, $Vlog) {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append(@'
 <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -823,6 +935,19 @@ table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px 10px
     foreach ($k in $tiles.Keys) { [void]$sb.Append("<div class=`"card`"><div class=`"k`">$(ConvertTo-HtmlText $k)</div><div class=`"v`">$(ConvertTo-HtmlText $tiles[$k])</div></div>") }
     [void]$sb.Append('</div>')
 
+    if ($Vlog -and $Vlog.Samples -gt 0) {
+        [void]$sb.Append('<h2>VRChat''s own numbers</h2><div class="grid">')
+        $vt = [ordered]@{
+            'Busy instances' = "~$($Vlog.Players) players, $($Vlog.Visible) visible"
+            'FPS' = "average $($Vlog.FpsMean), lowest $($Vlog.FpsMin)"
+            'CPU time per frame' = "$($Vlog.CpuMs) ms"
+            'GPU time per frame' = "$($Vlog.GpuMs) ms"
+            'Avatars behind fallbacks' = "$($Vlog.Fallback)"
+            'Anti-aliasing' = $(if ($Vlog.Antialiasing) { $Vlog.Antialiasing } else { 'unknown' })
+        }
+        foreach ($k in $vt.Keys) { [void]$sb.Append("<div class=`"card`"><div class=`"k`">$(ConvertTo-HtmlText $k)</div><div class=`"v`">$(ConvertTo-HtmlText $vt[$k])</div></div>") }
+        [void]$sb.Append('</div>')
+    }
     if ($Mem) {
         [void]$sb.Append('<h2>Memory right now</h2><div class="grid">')
         $mt = [ordered]@{
@@ -923,7 +1048,16 @@ $plan = Get-Plan $hw $headset $cacheDir $globalSs $autoSs $existingCache
 Write-Item 'Settings level' ("GPU {0}/4, CPU {1}/4 ({2})" -f $plan.GpuTier, $plan.CpuTier, $Mode)
 
 $mem = Get-MemorySnapshot
-$checks = Get-HealthChecks $hw $plan $headset $mem
+$vlog = Get-VRChatLogStats $dataDir
+if ($vlog -and $vlog.Samples -gt 0 -and $vlog.CpuMs -gt 11.1 -and $plan.VrHz -ge 120) { $plan.VrHzRec = $plan.VrHz }
+$checks = Get-HealthChecks $hw $plan $headset $mem $vlog
+if ($vlog -and $vlog.Samples -gt 0) {
+    Write-Title "VRChat's own numbers (from its log)"
+    Write-Item 'Busy instances' ("~{0} players, {1} visible" -f $vlog.Players, $vlog.Visible)
+    Write-Item 'FPS' ("average {0}, lowest {1}" -f $vlog.FpsMean, $vlog.FpsMin)
+    Write-Item 'Frame time' ("CPU {0} ms, GPU {1} ms" -f $vlog.CpuMs, $vlog.GpuMs)
+    Write-Item 'Settings seen' ("Graphics {0}, anti-aliasing {1}" -f $vlog.GraphicsQuality, $vlog.Antialiasing)
+}
 if ($mem) {
     Write-Title 'Memory right now'
     Write-Item 'RAM free' ("{0} of {1} GB (programs have asked for {2} GB)" -f $mem.AvailableGB, $mem.TotalGB, $mem.CommittedGB)
@@ -1014,6 +1148,7 @@ Add-Manual 'VRChat > Avatars' 'Maximum Shown Avatars' "$($plan.MaxShown)"
 Add-Manual 'VRChat > Avatars' 'Hide Avatars Beyond' $plan.HideBeyond
 Add-Manual 'VRChat > Avatars' 'Maximum Uncompressed Size' $plan.MaxUncompressed
 Add-Manual 'VRChat > Avatars' 'Maximum Download Size' $plan.MaxDownload
+Add-Manual 'VRChat > Avatars' 'Use Impostor as Fallback' 'On (blocked avatars look like themselves, cheaply)'
 Add-Manual 'VRChat > Camera' 'Resolution' 'Config File (uses the new photo resolution)'
 if ($plan.IsNvidia) {
     $w = 'NVIDIA App > Program Settings > VRChat'
@@ -1057,7 +1192,7 @@ $pending = @($changes | Where-Object { $_.Status -eq 'planned' })
 
 if ($ReportOnly) {
     $reportPath = Join-Path ([System.IO.Path]::GetTempPath()) 'VRChatOptimizer-report.html'
-    New-HtmlReport $reportPath $hw $headset $plan $changes $checks $manual $vrAdvice $false $mem
+    New-HtmlReport $reportPath $hw $headset $plan $changes $checks $manual $vrAdvice $false $mem $vlog
     Write-Host ''
     Write-Host "Report only: nothing was changed. Full report: $reportPath" -ForegroundColor Yellow
     if ($OnWindows -and -not $NoOpen) { Start-Process $reportPath }
@@ -1131,7 +1266,7 @@ if ($doWindows) {
 if (-not $WhatIfPreference) {
     Save-Manifest $manifest $backupDir
     $reportPath = Join-Path $backupDir 'report.html'
-    New-HtmlReport $reportPath $hw $headset $plan $changes $checks $manual $vrAdvice $true $mem
+    New-HtmlReport $reportPath $hw $headset $plan $changes $checks $manual $vrAdvice $true $mem $vlog
     $manual | ForEach-Object { '{0} | {1}: {2}' -f $_.Where, $_.Setting, $_.Value } | Set-Content -LiteralPath (Join-Path $backupDir 'recommendations.txt') -Encoding UTF8
     if ($plan.Launch -and $OnWindows) {
         try { Set-Clipboard -Value $plan.Launch; Write-Ok 'Recommended launch options copied to the clipboard.' } catch { Write-Skip 'Could not use the clipboard.' }

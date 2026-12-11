@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.2.0 (2026-12-11)
+
+- Reads VRChat's own log (read-only): FPS, CPU vs GPU time per frame in busy instances, anti-aliasing
+  and graphics settings, avatars behind fallbacks, freezes, world load times and world script errors.
+- Says plainly when VRChat is CPU-limited by other players' avatars, and keeps detail high in that case.
+- New tips: "Use Impostor as Fallback", restart after long sessions, honest headset refresh advice.
+- Launch options: above-normal process and main-thread priority; on Intel 12th-14th gen hybrid CPUs,
+  `--affinity` keeps VRChat on the Performance cores.
+
 ## 3.1.0 (2026-12-11)
 
 - High detail by default: never lowers render resolution, graphics or avatar limits unless you
