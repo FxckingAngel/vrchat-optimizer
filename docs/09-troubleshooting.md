@@ -13,7 +13,7 @@
 | Video players black or stuttering | Video decoding | Try `--disable-hw-video-decoding` (CPU heavy), then remove it again |
 | Crackling audio | Process priority set to High | Use `--process-priority=1` or remove it |
 | Worse performance after `--affinity` | Wrong mask for your CPU | Remove `--affinity` |
-| Something broke after using this repo | | Run `.\scripts\Apply-VRChatConfig.ps1 -Restore`, clear your launch options, reset the driver profile for VRChat.exe |
+| Something broke after using this repo | | Double-click `Restore-VRChat.cmd`, clear your launch options, reset the driver profile for VRChat.exe |
 
 ## Reading where the bottleneck is
 

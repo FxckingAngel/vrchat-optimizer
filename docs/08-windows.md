@@ -6,7 +6,7 @@ disabling, no timer hacks: those often cause more problems than they solve.
 | Setting | Where | Recommendation |
 |---|---|---|
 | Game Mode | Settings > Gaming > Game Mode | **On** |
-| Graphics preference for VRChat | Settings > System > Display > Graphics > VRChat.exe | **High performance** (matters on laptops with two GPUs). The script's `-SetGpuPreference` does this for you |
+| Graphics preference for VRChat | Settings > System > Display > Graphics > VRChat.exe | **High performance** (matters on laptops with two GPUs). The optimizer does this for you |
 | Background recording | Settings > Gaming > Captures | **Off** ("Record what happened") |
 | Optimizations for windowed games | Settings > System > Display > Graphics > Default graphics settings | **On** (Windows 11) |
 | Hardware-accelerated GPU scheduling | Same page | Test both. Usually best **on** with recent GPUs and drivers; turn it off if you get VR stutters |

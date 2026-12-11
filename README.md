@@ -1,86 +1,88 @@
 # VRChat Optimizer
 
-Better anti-aliasing, smoother frame rates and sharper visuals in VRChat, for desktop and
-PC VR, using **only official settings**. No mods, nothing that touches the game or Easy
-Anti-Cheat, so nothing here can get your account banned. See [SAFETY.md](SAFETY.md).
+**One click to make VRChat look smoother and run better on your PC.** It detects your GPU,
+CPU, RAM, monitor and VR headset, then applies the best **official** settings for that
+hardware, and tells you exactly what to set in the few places it can't change for you.
 
-## Quick start (5 minutes)
+The game itself stays exactly the same: no mods, nothing that touches `VRChat.exe` or
+Easy Anti-Cheat, so using this can't get your account banned. See [SAFETY.md](SAFETY.md).
 
-1. **In VRChat** (Settings > Graphics): Anti-Aliasing **x4** (x8 on desktop with a strong GPU),
-   Mirror Resolution **Half**, Particle Limiter **On**.
-2. **In VRChat** (Settings > Avatars): Block Poorly Optimized Avatars **Very Poor**,
-   Maximum Shown Avatars **20–30**.
-3. **Run the script** to set up a bigger download cache and 4K photos:
-   download this repo, then double-click **`apply.cmd`**. It backs up your old config first.
-4. **Sharper image:**
-   - Desktop: turn on **DLDSR** ([NVIDIA](docs/04-nvidia.md)) or **VSR** ([AMD](docs/05-amd.md))
-     and pick the higher resolution in VRChat.
-   - VR: raise VRChat's resolution in [SteamVR per-app settings](docs/06-steamvr.md) to
-     120–150%, or in [Virtual Desktop / Quest Link](docs/07-quest-pcvr.md).
-5. **Driver:** set VRChat.exe to Anisotropic filtering 16x, Texture filtering High quality,
-   Power management Prefer maximum performance, FXAA/MLAA off.
+## Use it
+
+1. [Download the ZIP](../../archive/refs/heads/main.zip) and extract it.
+2. Close VRChat and SteamVR.
+3. Double-click **`Optimize-VRChat.cmd`**. It shows what it found and what it will change,
+   and asks before doing anything.
+4. Do the short list of in-game and driver settings it prints for your PC (also saved to
+   `recommendations.txt` in the backup folder).
+
+**Undo everything:** double-click **`Restore-VRChat.cmd`**.
+
+Options: `Optimize-VRChat.cmd -Mode Quality` (sharper, needs headroom),
+`-Mode Performance` (more FPS), `-ReportOnly` (just show recommendations).
+
+## What it changes for you
+
+| Area | Change | Why |
+|---|---|---|
+| VRChat `config.json` | Bigger download cache (sized to your free disk), 4K photos | Fewer re-downloads and hitches when people load in |
+| SteamVR (VRChat only) | Per-app render resolution matched to your GPU and headset | Supersampling is the best VR anti-aliasing; too much is the #1 cause of VR lag |
+| Windows (your user only) | VRChat on the high-performance GPU, Game Mode on, background recording off | Avoids the wrong GPU on laptops and stops recording overhead |
+
+Every old value is saved first to `%LOCALAPPDATA%\VRChatOptimizer\backups\<date>\`, and
+restore puts back exactly those values. No admin rights, no internet connection.
+
+## What it tells you to do (tailored to your PC)
+
+- **Anti-aliasing level** for desktop and VR, mirror resolution, shadows, avatar limits.
+- **DLDSR / VSR** for desktop: the exact factor and resolution for your monitor. This is
+  the biggest anti-aliasing upgrade available on desktop.
+- **NVIDIA / AMD driver profile** settings for VRChat.
+- **Launch options**, copied to your clipboard (FPS cap for high refresh monitors, CPU
+  affinity for dual-CCD Ryzen X3D chips).
+
+These aren't automated because changing them needs either VRChat's internal settings
+storage or a third-party driver tool, and this project only uses official, documented paths.
 
 ## Anti-aliasing cheat sheet
 
 | Where you play | Best combination |
 |---|---|
-| Desktop, RTX GPU | MSAA x4–x8 + **DLDSR 2.25x** |
-| Desktop, AMD GPU | MSAA x4–x8 + **VSR** |
-| SteamVR headset | MSAA x4 + **SteamVR per-app resolution 120–150%** |
-| Quest over Virtual Desktop / Link | MSAA x4 + higher render resolution **and** higher bitrate |
+| Desktop, RTX GPU | MSAA x4 + **DLDSR** (x2 MSAA if your GPU is mid-range) |
+| Desktop, AMD GPU | MSAA x4 + **VSR** |
+| PC VR (SteamVR, Quest via Steam Link / Virtual Desktop / Link) | MSAA x4 + the right **render resolution** (the tool sets it) |
 
 MSAA smooths geometry edges; only higher resolution fixes texture and shader shimmer. Never
 add driver FXAA/MLAA: it blurs text.
 
 ## Guides
 
-1. [In-game settings](docs/01-in-game-settings.md): anti-aliasing, mirrors, avatar limits
-2. [Launch options](docs/02-launch-options.md): FPS cap, priority, X3D CPU affinity
-3. [config.json](docs/03-config-json.md): cache, camera and screenshot resolution
-4. [NVIDIA](docs/04-nvidia.md): driver profile, DLDSR
-5. [AMD](docs/05-amd.md): Adrenalin profile, VSR
-6. [SteamVR](docs/06-steamvr.md): supersampling, refresh rate, motion smoothing
-7. [Quest and streamed PCVR](docs/07-quest-pcvr.md): Virtual Desktop, Quest Link, Steam Link
-8. [Windows](docs/08-windows.md): Game Mode, GPU preference, HAGS, hardware
-9. [Troubleshooting](docs/09-troubleshooting.md): symptom → fix
+1. [In-game settings](docs/01-in-game-settings.md)
+2. [Launch options](docs/02-launch-options.md)
+3. [config.json](docs/03-config-json.md)
+4. [NVIDIA](docs/04-nvidia.md)
+5. [AMD](docs/05-amd.md)
+6. [SteamVR](docs/06-steamvr.md)
+7. [Quest and streamed PCVR](docs/07-quest-pcvr.md)
+8. [Windows](docs/08-windows.md)
+9. [Troubleshooting](docs/09-troubleshooting.md)
 
-## The script
-
-`scripts/Apply-VRChatConfig.ps1` writes VRChat's documented `config.json` options safely.
+## Advanced
 
 ```powershell
-# Preview without changing anything
-.\scripts\Apply-VRChatConfig.ps1 -WhatIf
-
-# Apply a preset: recommended (default), max-quality, low-disk, or a path to your own JSON
-.\scripts\Apply-VRChatConfig.ps1 -Preset max-quality
-
-# Move the cache to a faster drive (the folder must exist)
-.\scripts\Apply-VRChatConfig.ps1 -CacheDirectory "D:/VRChatCache"
-
-# Also make Windows run VRChat on the high-performance GPU (laptops)
-.\scripts\Apply-VRChatConfig.ps1 -SetGpuPreference
-
-# Undo
-.\scripts\Apply-VRChatConfig.ps1 -Restore
-.\scripts\Apply-VRChatConfig.ps1 -RemoveGpuPreference
+.\scripts\Optimize-VRChat.ps1 -WhatIf                 # preview, change nothing
+.\scripts\Optimize-VRChat.ps1 -Yes -Mode Performance  # no prompt
+.\scripts\Optimize-VRChat.ps1 -CacheDirectory "D:/VRChatCache"
+.\scripts\Optimize-VRChat.ps1 -SkipSteamVR -SkipWindows
+.\scripts\Optimize-VRChat.ps1 -Restore
 ```
 
-If PowerShell blocks the script, use `apply.cmd` (same arguments), or run
-`powershell -ExecutionPolicy Bypass -File .\scripts\Apply-VRChatConfig.ps1`.
-
-What it does:
-- Keeps every key already in your `config.json` and only adds or updates the preset's keys.
-- Validates every value against [VRChat's documented ranges](https://docs.vrchat.com/docs/configuration-file).
-- Backs up your current file as `config.json.bak-<date>` before writing.
-- Needs no admin rights and makes no network connections.
-
-Works with Windows PowerShell 5.1 (built into Windows) and PowerShell 7.
+Works with Windows PowerShell 5.1 (built into Windows 10/11) and PowerShell 7.
 
 ## Contributing
 
-Settings and menus change with VRChat, driver and SteamVR updates. Corrections with a source
-are very welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Settings move with VRChat, driver and SteamVR updates. Corrections with a source and
+benchmarks for the GPU tiers are very welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Disclaimer
 

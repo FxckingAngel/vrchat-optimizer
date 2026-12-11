@@ -1,0 +1,6 @@
+{
+   "GpuSpeed" : { "gpuSpeedRenderTargetScale" : 1.5 },
+   "LastKnown" : { "ActualHMDDriver" : "vrlink", "HMDModel" : "Oculus Quest3S" },
+   "steam.app.438100" : { "someOtherSetting" : "keep-me" },
+   "steamvr" : { "preferredRefreshRate" : 120, "supersampleManualOverride" : true, "supersampleScale" : 1.5 }
+}

@@ -13,6 +13,9 @@ Thanks for helping keep this accurate.
 ## Script changes
 
 - Keep it compatible with Windows PowerShell 5.1.
-- Only write keys documented at https://docs.vrchat.com/docs/configuration-file, and update the
-  validation table at the top of the script if VRChat changes a range.
-- Test with `-WhatIf` and against a throwaway folder: `-ConfigDir C:\temp\vrc-test`.
+- Only write keys documented at https://docs.vrchat.com/docs/configuration-file.
+- Every change must be recorded in the backup manifest before it's made, and undone by `-Restore`.
+- Run `tests\Run-Tests.ps1` (apply and restore against throwaway folders) and try `-ReportOnly`
+  on your own PC.
+- GPU tiers live in `Get-GpuTier`. When adding a GPU, include where it sits relative to cards
+  already listed.

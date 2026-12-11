@@ -13,16 +13,19 @@ modifying the client. This project is designed so that **nothing in it can get y
 **What this repo will never contain**
 - Client mods, mod loaders, or anything that injects into or patches `VRChat.exe`.
 - Anything that touches Easy Anti-Cheat or the game's files in the install folder.
-- Edits to VRChat's own registry settings, cache files or network traffic.
+- Edits to VRChat's own in-game settings storage, cache files or network traffic.
 
 Pull requests that add any of the above will be closed.
 
 **The script**
 
-`scripts/Apply-VRChatConfig.ps1` is plain PowerShell you can read in a few minutes. It:
-- writes only documented keys to `config.json`, after validating their ranges,
-- backs up your existing file first, and `-Restore` puts it back,
-- optionally sets one Windows GPU preference value for VRChat.exe (undo with `-RemoveGpuPreference`),
-- supports `-WhatIf` to preview everything without changing anything.
+`scripts/Optimize-VRChat.ps1` is plain PowerShell you can read. It:
+- reads your hardware (GPU, CPU, RAM, monitor) and SteamVR's settings file,
+- writes only documented keys to VRChat's `config.json`,
+- sets `resolutionScale` for VRChat in SteamVR's own settings file (`steamvr.vrsettings`),
+  only when SteamVR is closed,
+- sets three per-user Windows values (GPU preference for VRChat.exe, Game Mode, background recording),
+- saves every old value before changing it, and `-Restore` puts them back,
+- supports `-WhatIf` and `-ReportOnly` to preview without changing anything.
 
 It needs no administrator rights and makes no network connections.

@@ -35,16 +35,17 @@ Every world and avatar is downloaded, then decompressed. When the cache is full,
 throws things away and has to download them again next time, which shows up as hitches
 when people load in. If you have the disk space, 100–200 GB on an SSD is a cheap win.
 
-## Presets in this repo
+## What the optimizer sets
 
-| Preset | Cache | Expiry | Camera | Screenshots |
-|---|---|---|---|---|
-| `recommended` | 100 GB | 60 days | 3840×2160 | 3840×2160 |
-| `max-quality` | 200 GB | 90 days | 7680×4320 | 3840×2160 |
-| `low-disk` | 30 GB | 30 days | 1920×1080 | 1920×1080 |
+`Optimize-VRChat.cmd` picks these for your PC:
 
-Note that 8K camera photos take a noticeable moment to capture and are large files.
+| Key | Value |
+|---|---|
+| `cache_size` | 200 GB with 400+ GB free on the cache drive, 100 GB with 200+, 50 GB with 100+, else 30. Never lowers a size you already set |
+| `cache_expiry_delay` | 60 days |
+| camera / screenshot resolution | 3840×2160 (1920×1080 on entry-level GPUs or 4 GB VRAM) |
 
-To make your own preset, copy one of the files in `presets/`, edit it, and run
-`.\scripts\Apply-VRChatConfig.ps1 -Preset .\my-preset.json`. The script checks every
-value against the ranges above before writing anything.
+8K camera photos (7680×4320) are possible if you set them yourself, but take a moment to
+capture and are large files.
+
+Add `-CacheDirectory "D:/VRChatCache"` to move the cache to a faster drive (the folder must exist).

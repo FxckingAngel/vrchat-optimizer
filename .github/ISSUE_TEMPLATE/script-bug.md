@@ -1,6 +1,6 @@
 ---
 name: Script problem
-about: Apply-VRChatConfig.ps1 failed or did something unexpected
+about: The optimizer failed or did something unexpected
 labels: bug
 ---
 
