@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.1.0 (2026-12-11)
+
+- High detail by default: never lowers render resolution, graphics or avatar limits unless you
+  choose `-Mode Performance` or `-Mode Memory`.
+- Memory check: free RAM, commit vs physical RAM, page file, VRChat and SteamVR memory, video
+  memory spill, and the background apps using the most RAM with a fix for each.
+- `Free-Memory.cmd`: asks before closing each RAM-heavy app before a VR session.
+- New memory guide (docs/10-memory.md).
+
 ## 3.0.0 (2026-12-11)
 
 - Health check: single-channel memory, XMP/EXPO, RAM size, driver age, monitor refresh, power plan,

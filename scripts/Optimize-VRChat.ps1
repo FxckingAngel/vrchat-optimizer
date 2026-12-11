@@ -1,7 +1,7 @@
 [CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = 'Optimize')]
 param(
     [Parameter(ParameterSetName = 'Optimize')]
-    [ValidateSet('Auto', 'Quality', 'Balanced', 'Performance')]
+    [ValidateSet('Auto', 'Quality', 'Balanced', 'Performance', 'Memory')]
     [string]$Mode = 'Auto',
 
     [Parameter(ParameterSetName = 'Optimize')]
@@ -22,6 +22,9 @@ param(
     [Parameter(ParameterSetName = 'Optimize')]
     [switch]$NoOpen,
 
+    [Parameter(ParameterSetName = 'FreeMemory', Mandatory = $true)]
+    [switch]$FreeMemory,
+
     [Parameter(ParameterSetName = 'Restore', Mandatory = $true)]
     [switch]$Restore,
 
@@ -40,7 +43,7 @@ trap {
     exit 1
 }
 
-$ToolVersion = '3.0.0'
+$ToolVersion = '3.1.0'
 $VRChatAppId = '438100'
 $OnWindows = ($env:OS -eq 'Windows_NT')
 $PowerPlans = @{
@@ -235,8 +238,121 @@ function Get-Hardware([string]$CacheDir) {
     }
 }
 
+$RamTips = @{
+    'chrome' = 'Close it, or turn on Memory Saver (Settings > Performance).'
+    'msedge' = 'Close it, or turn on Sleeping tabs / Efficiency mode (Settings > System and performance).'
+    'firefox' = 'Close it or close tabs you don''t need.'
+    'opera' = 'Close it or close tabs you don''t need.'; 'brave' = 'Close it, or turn on Memory Saver.'
+    'Discord' = 'Fine to keep if you use it for voice. Run only one Discord client.'
+    'DiscordPTB' = 'Fine to keep if you use it for voice. Run only one Discord client (PTB, Canary or stable).'
+    'DiscordCanary' = 'Fine to keep if you use it for voice. Run only one Discord client.'
+    'ChatGPT' = 'Close desktop AI apps while you play.'
+    'steamwebhelper' = 'Steam''s built-in browser. Close the Steam window (Steam keeps running in the tray).'
+    'Spotify' = 'Small cost; fine to keep for music.'
+    'NVIDIA Broadcast' = 'Close it if you aren''t using its mic or camera effects (it also uses GPU time).'
+    'wallpaper64' = 'Exit Wallpaper Engine before VR, or set it to Stop when another app is in focus.'
+    'wallpaper32' = 'Exit Wallpaper Engine before VR, or set it to Stop when another app is in focus.'
+    'msedgewebview2' = 'Web view used by other apps (often Widgets, launchers or chat apps). Closing those apps frees it.'
+    'python' = 'A Python script you are running. Stop it if you don''t need it now.'
+    'Teams' = 'Close it while you play.'; 'ms-teams' = 'Close it while you play.'; 'slack' = 'Close it while you play.'
+    'EpicGamesLauncher' = 'Close it while you play.'; 'Battle.net' = 'Close it while you play.'
+}
+$KeepProcesses = @('VRChat', 'vrserver', 'vrcompositor', 'vrmonitor', 'vrwebhelper', 'vrdashboard', 'vrstartup', 'steam', 'steamwebhelper',
+    'VirtualDesktop.Streamer', 'OVRServer_x64', 'OculusClient', 'svchost', 'System', 'Registry', 'Memory Compression', 'dwm', 'explorer',
+    'MsMpEng', 'csrss', 'lsass', 'services', 'wininit', 'winlogon', 'smss', 'fontdrvhost', 'audiodg', 'ctfmon', 'SearchHost',
+    'StartMenuExperienceHost', 'ShellExperienceHost', 'RuntimeBroker', 'sihost', 'taskhostw', 'TextInputHost', 'powershell', 'pwsh',
+    'conhost', 'WindowsTerminal', 'OpenConsole', 'Idle', 'NVDisplay.Container', 'nvcontainer', 'spoolsv', 'WmiPrvSE', 'dllhost')
+
+function Get-AppMemory {
+    $rows = @()
+    foreach ($g in (Get-Process -ErrorAction SilentlyContinue | Group-Object ProcessName)) {
+        $priv = ($g.Group | Measure-Object PrivateMemorySize64 -Sum).Sum
+        $rows += [pscustomobject]@{ Name = $g.Name; Count = $g.Count; PrivateMB = [int]($priv / 1MB) }
+    }
+    return ($rows | Sort-Object PrivateMB -Descending)
+}
+
+function Get-MemorySnapshot {
+    if ($HardwareOverride -or -not $OnWindows) { return $null }
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+    $snap = [ordered]@{
+        TotalGB = 0.0; AvailableGB = 0.0; CommittedGB = 0.0; CommitLimitGB = 0.0; PagesInPerSec = 0
+        PageFileGB = 0; PageFileAuto = $false; PageFileOn = ''; VramUsedGB = 0.0; VramSharedGB = 0.0
+        VRChatPrivateGB = 0.0; VRChatWorkingGB = 0.0; SteamVRMB = 0; Apps = @(); FreeableMB = 0
+    }
+    if ($os) {
+        $snap.TotalGB = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
+        $snap.AvailableGB = [math]::Round($os.FreePhysicalMemory / 1MB, 1)
+    }
+    try {
+        $c = Get-Counter -Counter '\Memory\Committed Bytes', '\Memory\Commit Limit', '\Memory\Available MBytes', '\Memory\Pages Input/sec' -SampleInterval 1 -MaxSamples 2 -ErrorAction Stop
+        foreach ($g in ($c.CounterSamples | Group-Object Path)) {
+            $avg = ($g.Group | Measure-Object CookedValue -Average).Average
+            if ($g.Name -like '*committed bytes') { $snap.CommittedGB = [math]::Round($avg / 1GB, 1) }
+            elseif ($g.Name -like '*commit limit') { $snap.CommitLimitGB = [math]::Round($avg / 1GB, 1) }
+            elseif ($g.Name -like '*available mbytes') { $snap.AvailableGB = [math]::Round($avg / 1024, 1) }
+            elseif ($g.Name -like '*pages input/sec') { $snap.PagesInPerSec = [int]$avg }
+        }
+    } catch { Write-Verbose "Memory counters unavailable: $($_.Exception.Message)" }
+    try {
+        $g = Get-Counter -Counter '\GPU Adapter Memory(*)\Dedicated Usage', '\GPU Adapter Memory(*)\Shared Usage' -ErrorAction Stop
+        $ded = ($g.CounterSamples | Where-Object { $_.Path -like '*dedicated usage' } | Measure-Object CookedValue -Maximum).Maximum
+        $sha = ($g.CounterSamples | Where-Object { $_.Path -like '*shared usage' } | Measure-Object CookedValue -Maximum).Maximum
+        $snap.VramUsedGB = [math]::Round($ded / 1GB, 1); $snap.VramSharedGB = [math]::Round($sha / 1GB, 1)
+    } catch { Write-Verbose "GPU memory counters unavailable: $($_.Exception.Message)" }
+    $pf = @(Get-CimInstance -ClassName Win32_PageFileUsage -ErrorAction SilentlyContinue)
+    if ($pf.Count -gt 0) {
+        $snap.PageFileGB = [int](($pf | Measure-Object AllocatedBaseSize -Sum).Sum / 1024)
+        $snap.PageFileOn = ($pf | ForEach-Object { $_.Name.Substring(0, 2) }) -join ', '
+    }
+    if ($cs) { $snap.PageFileAuto = [bool]$cs.AutomaticManagedPagefile }
+
+    $apps = @(Get-AppMemory)
+    $vrc = $apps | Where-Object { $_.Name -eq 'VRChat' } | Select-Object -First 1
+    $vp = Get-Process -Name 'VRChat' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($vp) { $snap.VRChatPrivateGB = [math]::Round($vp.PrivateMemorySize64 / 1GB, 1); $snap.VRChatWorkingGB = [math]::Round($vp.WorkingSet64 / 1GB, 1) }
+    $null = $vrc
+    $snap.SteamVRMB = [int](($apps | Where-Object { $_.Name -in @('vrserver', 'vrcompositor', 'vrmonitor', 'vrwebhelper', 'vrdashboard', 'steamtours') } | Measure-Object PrivateMB -Sum).Sum)
+    $hungry = @()
+    foreach ($a in $apps) {
+        if ($a.PrivateMB -lt 300) { break }
+        if ($KeepProcesses -contains $a.Name) { continue }
+        $tip = if ($RamTips.ContainsKey($a.Name)) { $RamTips[$a.Name] } else { 'Close it if you don''t need it while playing.' }
+        $hungry += [pscustomobject]@{ Name = $a.Name; Count = $a.Count; PrivateMB = $a.PrivateMB; Tip = $tip }
+    }
+    $snap.Apps = $hungry
+    $snap.FreeableMB = [int](($hungry | Where-Object { $_.Name -notmatch '^Discord' } | Measure-Object PrivateMB -Sum).Sum)
+    return [pscustomobject]$snap
+}
+
+function Invoke-FreeMemory {
+    if (-not $OnWindows) { throw '-FreeMemory only works on Windows.' }
+    Write-Title 'Free memory before VR'
+    $snap = Get-MemorySnapshot
+    Write-Host ("  RAM available now: {0} GB of {1} GB" -f $snap.AvailableGB, $snap.TotalGB)
+    if (@($snap.Apps).Count -eq 0) { Write-Host '  No large background apps found.' -ForegroundColor Green; return }
+    Write-Host '  Each app is closed like clicking its X, so it can ask you to save. Nothing is force-killed.'
+    foreach ($a in $snap.Apps) {
+        $answer = Read-Host ("  Close {0} ({1} MB)? [y/N]" -f $a.Name, $a.PrivateMB)
+        if ($answer -notmatch '^(y|yes)$') { continue }
+        $closed = 0
+        foreach ($p in (Get-Process -Name $a.Name -ErrorAction SilentlyContinue)) {
+            if ($p.MainWindowHandle -ne 0 -and $p.CloseMainWindow()) { $closed++ }
+        }
+        if ($closed -gt 0) { Write-Ok "$($a.Name): asked to close." }
+        else { Write-Skip "$($a.Name) has no window to close (it may live in the tray). Close it from its tray icon." }
+    }
+    Start-Sleep -Seconds 3
+    $after = Get-MemorySnapshot
+    Write-Host ''
+    Write-Host ("  RAM available: {0} GB -> {1} GB" -f $snap.AvailableGB, $after.AvailableGB) -ForegroundColor Green
+}
+
 function Get-HeadsetInfo($SteamVRSettings) {
-    $info = [pscustomobject]@{ Model = $null; Driver = $null; Hz = $null; Streamer = $null }
+    $info = [pscustomobject]@{ Model = $null; Driver = $null; Hz = $null; Streamer = $null; CurrentPerApp = 100 }
+    $vrcApp = Get-JsonProp $SteamVRSettings "steam.app.$VRChatAppId"
+    if (Test-JsonProp $vrcApp 'resolutionScale') { $info.CurrentPerApp = [int](Get-JsonProp $vrcApp 'resolutionScale') }
     $last = Get-JsonProp $SteamVRSettings 'LastKnown'
     if ($last) {
         $info.Model = Get-JsonProp $last 'HMDModel'
@@ -291,6 +407,8 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
     $tier = $gpuTier
     if ($Mode -eq 'Quality') { $tier = [math]::Min(4, $tier + 1) }
     if ($Mode -eq 'Performance') { $tier = [math]::Max(1, $tier - 1); $cpuTier = [math]::Max(1, $cpuTier - 1) }
+    $lowerAllowed = ($Mode -eq 'Performance')
+    $memorySaver = ($Mode -eq 'Memory')
     $isNvidia = $Hw.GpuName -match 'NVIDIA'
     $isRtx = $Hw.GpuName -match 'RTX'
     $isAmd = $Hw.GpuName -match 'AMD|Radeon'
@@ -309,18 +427,36 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
     }
     if ($CacheDirectory) { $config['cache_directory'] = ($CacheDirectory -replace '\\', '/') }
 
-    $msaaDesktop = @('', 'x2', 'x4', 'x8', 'x8')[$tier]
-    $msaaVR = @('', 'x2', 'x4', 'x4', 'x8')[$tier]
-    $mirror = @('', 'Quarter', 'Half', 'Half', 'Full')[$tier]
-    $shadows = @('', 'Low', 'Medium', 'High', 'High')[$tier]
-    $pixelLights = @('', 'Low', 'Medium', 'Medium', 'High')[$tier]
+    if ($lowerAllowed) {
+        $msaaDesktop = @('', 'x2', 'x4', 'x8', 'x8')[$tier]
+        $msaaVR = @('', 'x2', 'x4', 'x4', 'x8')[$tier]
+        $mirror = @('', 'Quarter', 'Half', 'Half', 'Full')[$tier]
+        $shadows = @('', 'Low', 'Medium', 'High', 'High')[$tier]
+        $pixelLights = @('', 'Low', 'Medium', 'Medium', 'High')[$tier]
+    } else {
 
-    $shown = @(0, 10, 15, 25, 35)[$cpuTier]
-    if ($Hw.RamGB -le 8) { $shown = [math]::Min($shown, 10) }
-    elseif ($Hw.RamGB -lt 32) { $shown = [math]::Min($shown, 25) }
-    $hide = if ($cpuTier -le 2) { '20 m' } else { 'Off (25 m in big events)' }
-    $block = if ($cpuTier -le 1 -or $Hw.RamGB -le 8) { 'Poor and Below' } else { 'Very Poor' }
-    $maxUncompressed = if ($Hw.RamGB -le 16) { '250 MB' } else { '300 MB' }
+        $msaaDesktop = @('', 'x4', 'x4', 'x8', 'x8')[$tier]
+        $msaaVR = @('', 'x4', 'x4', 'x4', 'x8')[$tier]
+        $mirror = @('', 'Full (Half if a mirror drops FPS)', 'Full (Half if a mirror drops FPS)', 'Full', 'Full')[$tier]
+        $shadows = 'High'
+        $pixelLights = @('', 'Medium', 'Medium', 'High', 'High')[$tier]
+    }
+
+    if ($memorySaver -or $lowerAllowed) {
+        $shown = @(0, 10, 12, 20, 30)[$cpuTier]
+        if ($Hw.RamGB -le 16) { $shown = [math]::Min($shown, 12) }
+        $hide = '15 m'
+        $block = 'Poor and Below'
+        $maxUncompressed = '150 MB'
+        $maxDownload = '50 MB'
+    } else {
+
+        $shown = 'Off (no limit)'
+        $hide = 'Off'
+        $block = 'Very Poor'
+        $maxUncompressed = '300 MB'
+        $maxDownload = '200 MB'
+    }
 
     $dsr = $null
     if ($tier -ge 2) {
@@ -338,13 +474,13 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
             }
         }
     }
-    if ($dsr -and $tier -le 2) { $msaaDesktop = 'x2 with DLDSR/VSR (x4 without)' }
+    if ($dsr -and $tier -le 2 -and $lowerAllowed) { $msaaDesktop = 'x2 with DLDSR/VSR (x4 without)' }
 
     $hz = 90
     if ($Headset.Hz) { $hz = [int]$Headset.Hz }
     if ($AutoSsPct -gt 0) {
 
-        $factor = @{ Auto = 0.8; Balanced = 0.8; Quality = 1.0; Performance = 0.65 }[$Mode]
+        $factor = @{ Auto = 0.8; Balanced = 0.8; Quality = 1.0; Performance = 0.65; Memory = 0.8 }[$Mode]
         $target = [math]::Round($AutoSsPct * $factor / 5) * 5
     } else {
         $baseTarget = @(0, 70, 100, 130, 160)[$tier]
@@ -352,6 +488,10 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
     }
     $perApp = [math]::Round(($target / $GlobalSsPct * 100) / 5) * 5
     $perApp = [math]::Max(20, [math]::Min(500, $perApp))
+
+    $currentPerApp = 100
+    if ($Headset.PSObject.Properties['CurrentPerApp'] -and $Headset.CurrentPerApp) { $currentPerApp = [int]$Headset.CurrentPerApp }
+    if (-not $lowerAllowed -and $perApp -lt $currentPerApp) { $perApp = $currentPerApp; $target = [math]::Round($GlobalSsPct * $perApp / 100) }
     $vrHzRec = @(0, 72, 90, 90, 120)[[math]::Min($tier, $cpuTier + 1)]
     if ($tier -eq 3 -and $cpuTier -ge 3) { $vrHzRec = 120 }
 
@@ -366,13 +506,14 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
         IsNvidia = $isNvidia; IsRtx = $isRtx; IsAmd = $isAmd
         FreeDiskGB = $free; Config = $config
         MsaaDesktop = $msaaDesktop; MsaaVR = $msaaVR; Mirror = $mirror; Shadows = $shadows; PixelLights = $pixelLights
-        MaxShown = $shown; HideBeyond = $hide; Block = $block; MaxUncompressed = $maxUncompressed
+        MaxShown = $shown; HideBeyond = $hide; Block = $block; MaxUncompressed = $maxUncompressed; MaxDownload = $maxDownload
+        LowerAllowed = $lowerAllowed; MemorySaver = $memorySaver
         Dsr = $dsr; VrHz = $hz; VrHzRec = $vrHzRec; VrTarget = $target; VrPerApp = [int]$perApp; GlobalSsPct = $GlobalSsPct
         Launch = ($launch -join ' '); AffinityNote = $affinityNote
     }
 }
 
-function Get-HealthChecks($Hw, $Plan, $Headset) {
+function Get-HealthChecks($Hw, $Plan, $Headset, $Mem) {
     $checks = New-Object System.Collections.Generic.List[object]
     $add = { param($Status, $Area, $Finding, $Fix) $checks.Add([pscustomobject]@{ Status = $Status; Area = $Area; Finding = $Finding; Fix = $Fix }) }
 
@@ -394,6 +535,30 @@ function Get-HealthChecks($Hw, $Plan, $Headset) {
         & $add 'info' 'Memory size' "$($Hw.RamGB) GB RAM." 'Fine for most instances. 32 GB helps in large events with many avatars.'
     } elseif ($Hw.RamGB -ge 32) {
         & $add 'ok' 'Memory size' "$($Hw.RamGB) GB RAM." ''
+    }
+
+    if ($Mem) {
+        $ratio = if ($Mem.TotalGB -gt 0) { $Mem.CommittedGB / $Mem.TotalGB } else { 0 }
+        if ($ratio -ge 1.5) {
+            & $add 'warn' 'Memory pressure' ("Programs have asked for {0} GB but you have {1} GB of RAM, so Windows is moving parts of them to the page file." -f $Mem.CommittedGB, $Mem.TotalGB) 'This is what causes hitches when you turn around or someone loads in. Closing the apps listed under "Memory right now" fixes it without lowering any graphics.'
+        } elseif ($ratio -ge 1.0) {
+            & $add 'info' 'Memory pressure' ("{0} GB committed on {1} GB of RAM." -f $Mem.CommittedGB, $Mem.TotalGB) 'Some paging is normal. Close large background apps before busy instances.'
+        } elseif ($Mem.CommittedGB -gt 0) {
+            & $add 'ok' 'Memory pressure' ("{0} GB committed on {1} GB of RAM." -f $Mem.CommittedGB, $Mem.TotalGB) ''
+        }
+        if ($Mem.AvailableGB -gt 0 -and $Mem.AvailableGB -lt 2.5) {
+            & $add 'warn' 'Free RAM' "Only $($Mem.AvailableGB) GB of RAM free right now." 'Run Free-Memory.cmd before VR to close what you don''t need.'
+        }
+        if ($Mem.PageFileGB -eq 0) {
+            & $add 'warn' 'Page file' 'No page file.' 'VRChat can crash when RAM runs out. Set it back to "System managed size" in System > About > Advanced system settings > Performance > Advanced > Virtual memory.'
+        } elseif (-not $Mem.PageFileAuto -and $Mem.PageFileGB -lt [math]::Ceiling($Mem.TotalGB)) {
+            & $add 'warn' 'Page file' "Page file is fixed at $($Mem.PageFileGB) GB, smaller than your RAM." 'Set it to "System managed size" on your SSD (Virtual memory settings) so VRChat doesn''t run out of memory.'
+        } else {
+            & $add 'ok' 'Page file' ("{0} GB on {1}{2}." -f $Mem.PageFileGB, $Mem.PageFileOn, $(if ($Mem.PageFileAuto) { ', system managed' } else { '' })) ''
+        }
+        if ($Hw.GpuVramGB -gt 0 -and $Mem.VramUsedGB -ge ($Hw.GpuVramGB * 0.85)) {
+            & $add 'info' 'Video memory' ("{0} of {1} GB video memory in use, {2} GB spilled into system RAM." -f $Mem.VramUsedGB, $Hw.GpuVramGB, $Mem.VramSharedGB) 'When video memory is full, avatar textures move into system RAM and add to memory pressure. Freeing system RAM gives that spill room.'
+        }
     }
 
     if ($Hw.GpuDriverDays -gt 180) {
@@ -439,7 +604,7 @@ function Get-HealthChecks($Hw, $Plan, $Headset) {
     }
 
     if ($Headset.Model -and $Plan.VrHz -gt $Plan.VrHzRec) {
-        & $add 'warn' 'Headset refresh' "Headset runs at $($Plan.VrHz) Hz." "On this PC, $($Plan.VrHzRec) Hz is much easier to hold in VRChat and lets you keep a sharper image. Change it in the headset's streaming app or SteamVR."
+        & $add 'info' 'Headset refresh' "Headset runs at $($Plan.VrHz) Hz." "On this PC, $($Plan.VrHzRec) Hz is much easier to hold in VRChat and lets you keep a sharper image. Change it in the headset's streaming app or SteamVR."
     }
     return , $checks
 }
@@ -450,6 +615,7 @@ function Get-VrAdvice($Hw, $Headset, $Plan) {
     $model = [string]$Headset.Model
     $av1 = ($model -match 'Quest\s*3') -and (Test-Av1Gpu $Hw.GpuName)
     $lines.Add("Refresh rate: $($Plan.VrHzRec) Hz. VRChat MSAA in VR: $($Plan.MsaaVR).")
+    $lines.Add('SteamVR Home costs about 1 GB of RAM: SteamVR > Settings > General > SteamVR Home: Off.')
     $lines.Add('Set render resolution in one place only (this tool uses SteamVR per-app); leave the streaming app at its default so the two don''t multiply.')
     switch ($Headset.Streamer) {
         'Steam Link' {
@@ -619,7 +785,7 @@ function Invoke-Restore {
 
 function ConvertTo-HtmlText($Text) { return [System.Net.WebUtility]::HtmlEncode([string]$Text) }
 
-function New-HtmlReport([string]$Path, $Hw, $Headset, $Plan, $Changes, $Checks, $Manual, $VrAdvice, [bool]$Applied) {
+function New-HtmlReport([string]$Path, $Hw, $Headset, $Plan, $Changes, $Checks, $Manual, $VrAdvice, [bool]$Applied, $Mem) {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append(@'
 <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -657,6 +823,25 @@ table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px 10px
     foreach ($k in $tiles.Keys) { [void]$sb.Append("<div class=`"card`"><div class=`"k`">$(ConvertTo-HtmlText $k)</div><div class=`"v`">$(ConvertTo-HtmlText $tiles[$k])</div></div>") }
     [void]$sb.Append('</div>')
 
+    if ($Mem) {
+        [void]$sb.Append('<h2>Memory right now</h2><div class="grid">')
+        $mt = [ordered]@{
+            'RAM free' = "$($Mem.AvailableGB) of $($Mem.TotalGB) GB"
+            'Committed (asked for)' = "$($Mem.CommittedGB) GB"
+            'VRChat' = $(if ($Mem.VRChatPrivateGB -gt 0) { "$($Mem.VRChatPrivateGB) GB ($($Mem.VRChatWorkingGB) GB in RAM)" } else { 'not running' })
+            'SteamVR' = "$($Mem.SteamVRMB) MB"
+            'Video memory' = "$($Mem.VramUsedGB) GB used, $($Mem.VramSharedGB) GB in system RAM"
+            'Could free' = "about $([math]::Round($Mem.FreeableMB / 1024, 1)) GB"
+        }
+        foreach ($k in $mt.Keys) { [void]$sb.Append("<div class=`"card`"><div class=`"k`">$(ConvertTo-HtmlText $k)</div><div class=`"v`">$(ConvertTo-HtmlText $mt[$k])</div></div>") }
+        [void]$sb.Append('</div>')
+        if (@($Mem.Apps).Count -gt 0) {
+            [void]$sb.Append('<div class="card"><table><tr><th>App</th><th>RAM</th><th>What to do</th></tr>')
+            foreach ($a in $Mem.Apps) { [void]$sb.Append("<tr><td>$(ConvertTo-HtmlText $a.Name)</td><td>$($a.PrivateMB) MB</td><td>$(ConvertTo-HtmlText $a.Tip)</td></tr>") }
+            [void]$sb.Append('</table><p class="k">Free-Memory.cmd closes these for you, asking first for each one.</p></div>')
+        }
+    }
+
     [void]$sb.Append('<h2>Health check</h2><div class="card"><table><tr><th></th><th>Area</th><th>Finding</th><th>What to do</th></tr>')
     foreach ($c in $Checks) {
         $label = @{ ok = 'OK'; warn = 'Check'; fix = 'Fixing'; info = 'Tip' }[$c.Status]
@@ -687,6 +872,7 @@ table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px 10px
 }
 
 if ($Restore) { Invoke-Restore; return }
+if ($FreeMemory) { Invoke-FreeMemory; return }
 
 $dataDir = Get-VRChatDataDir
 $configPath = Join-Path $dataDir 'config.json'
@@ -736,7 +922,17 @@ if (Test-JsonProp $existingConfig 'cache_size') { [void][int]::TryParse([string]
 $plan = Get-Plan $hw $headset $cacheDir $globalSs $autoSs $existingCache
 Write-Item 'Settings level' ("GPU {0}/4, CPU {1}/4 ({2})" -f $plan.GpuTier, $plan.CpuTier, $Mode)
 
-$checks = Get-HealthChecks $hw $plan $headset
+$mem = Get-MemorySnapshot
+$checks = Get-HealthChecks $hw $plan $headset $mem
+if ($mem) {
+    Write-Title 'Memory right now'
+    Write-Item 'RAM free' ("{0} of {1} GB (programs have asked for {2} GB)" -f $mem.AvailableGB, $mem.TotalGB, $mem.CommittedGB)
+    if ($mem.VRChatPrivateGB -gt 0) { Write-Item 'VRChat' ("{0} GB ({1} GB in RAM)" -f $mem.VRChatPrivateGB, $mem.VRChatWorkingGB) }
+    Write-Item 'Video memory' ("{0} GB used, {1} GB spilled into RAM" -f $mem.VramUsedGB, $mem.VramSharedGB)
+    foreach ($a in $mem.Apps) { Write-Host ("    {0,-22} {1,6} MB  {2}" -f $a.Name, $a.PrivateMB, $a.Tip) }
+    if ($mem.FreeableMB -gt 0) { Write-Host ("  Closing these could free about {0} GB. Free-Memory.cmd does it, asking first." -f [math]::Round($mem.FreeableMB / 1024, 1)) -ForegroundColor Cyan }
+}
+
 Write-Title 'Health check'
 foreach ($c in $checks) {
     $color = @{ ok = 'Green'; warn = 'Yellow'; fix = 'Cyan'; info = 'Gray' }[$c.Status]
@@ -767,7 +963,8 @@ if ($vrSettings -and -not $SkipSteamVR) {
     $oldPerApp = if (Test-JsonProp $app 'resolutionScale') { [int](Get-JsonProp $app 'resolutionScale') } else { 100 }
     $oldTotal = [math]::Round($plan.GlobalSsPct * $oldPerApp / 100)
     $st = if ($oldPerApp -eq $plan.VrPerApp) { 'unchanged' } else { 'planned' }
-    Add-Change 'steamvr' 'SteamVR (VRChat only)' 'Render resolution' "$oldPerApp% (~$oldTotal% total)" "$($plan.VrPerApp)% (~$($plan.VrTarget)% total)" $st
+    $vrNote = if ($st -eq 'unchanged' -and -not $plan.LowerAllowed) { 'kept for high detail (-Mode Performance lowers it)' } else { '' }
+    $changes.Add([pscustomobject]@{ Id = 'steamvr'; Area = 'SteamVR (VRChat only)'; Setting = 'Render resolution'; Before = "$oldPerApp% (~$oldTotal% total)"; After = "$($plan.VrPerApp)% (~$($plan.VrTarget)% total)"; Status = $st; Note = $vrNote })
 }
 
 $vrchatExe = Find-VRChatExe $steamRoot
@@ -816,6 +1013,7 @@ Add-Manual 'VRChat > Avatars' 'Block Poorly Optimized Avatars' $plan.Block
 Add-Manual 'VRChat > Avatars' 'Maximum Shown Avatars' "$($plan.MaxShown)"
 Add-Manual 'VRChat > Avatars' 'Hide Avatars Beyond' $plan.HideBeyond
 Add-Manual 'VRChat > Avatars' 'Maximum Uncompressed Size' $plan.MaxUncompressed
+Add-Manual 'VRChat > Avatars' 'Maximum Download Size' $plan.MaxDownload
 Add-Manual 'VRChat > Camera' 'Resolution' 'Config File (uses the new photo resolution)'
 if ($plan.IsNvidia) {
     $w = 'NVIDIA App > Program Settings > VRChat'
@@ -859,7 +1057,7 @@ $pending = @($changes | Where-Object { $_.Status -eq 'planned' })
 
 if ($ReportOnly) {
     $reportPath = Join-Path ([System.IO.Path]::GetTempPath()) 'VRChatOptimizer-report.html'
-    New-HtmlReport $reportPath $hw $headset $plan $changes $checks $manual $vrAdvice $false
+    New-HtmlReport $reportPath $hw $headset $plan $changes $checks $manual $vrAdvice $false $mem
     Write-Host ''
     Write-Host "Report only: nothing was changed. Full report: $reportPath" -ForegroundColor Yellow
     if ($OnWindows -and -not $NoOpen) { Start-Process $reportPath }
@@ -887,7 +1085,7 @@ if ($OnWindows -and (Get-Process -Name 'VRChat' -ErrorAction SilentlyContinue)) 
 
 Write-Title 'Applying'
 $manifest = New-Manifest
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $backupDir = Join-Path (Get-BackupRoot) $stamp
 
 if ((Test-Planned 'config.') -and $PSCmdlet.ShouldProcess($configPath, 'Update VRChat config.json')) {
@@ -933,7 +1131,7 @@ if ($doWindows) {
 if (-not $WhatIfPreference) {
     Save-Manifest $manifest $backupDir
     $reportPath = Join-Path $backupDir 'report.html'
-    New-HtmlReport $reportPath $hw $headset $plan $changes $checks $manual $vrAdvice $true
+    New-HtmlReport $reportPath $hw $headset $plan $changes $checks $manual $vrAdvice $true $mem
     $manual | ForEach-Object { '{0} | {1}: {2}' -f $_.Where, $_.Setting, $_.Value } | Set-Content -LiteralPath (Join-Path $backupDir 'recommendations.txt') -Encoding UTF8
     if ($plan.Launch -and $OnWindows) {
         try { Set-Clipboard -Value $plan.Launch; Write-Ok 'Recommended launch options copied to the clipboard.' } catch { Write-Skip 'Could not use the clipboard.' }

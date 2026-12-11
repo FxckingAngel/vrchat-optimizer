@@ -19,17 +19,33 @@ Easy Anti-Cheat, so using this can't get your account banned. See [SAFETY.md](SA
 
 **Undo everything:** double-click **`Restore-VRChat.cmd`**.
 
-Options: `Optimize-VRChat.cmd -Mode Quality` (sharper, needs headroom),
-`-Mode Performance` (more FPS), `-ReportOnly` (just show recommendations).
+**Before a VR session:** double-click **`Free-Memory.cmd`**. It lists the apps using the most
+RAM and asks before closing each one (like clicking X, so nothing loses unsaved work).
+
+**High detail by default.** The optimizer never lowers render resolution, graphics settings or
+avatar limits on its own. It finds performance elsewhere: memory, background apps, cache,
+frame pacing, power and streaming. If you *want* to trade detail for FPS, it's opt-in:
+
+- `Optimize-VRChat.cmd -Mode Performance`: lower resolution and graphics.
+- `Optimize-VRChat.cmd -Mode Memory`: stricter avatar limits to save RAM.
+- `Optimize-VRChat.cmd -Mode Quality`: aim higher. `-ReportOnly`: just show the report.
 
 ## What it changes for you
 
 | Area | Change | Why |
 |---|---|---|
 | VRChat `config.json` | Bigger download cache (sized to your free disk), 4K photos | Fewer re-downloads and hitches when people load in |
-| SteamVR (VRChat only) | Per-app render resolution matched to your GPU and headset | Supersampling is the best VR anti-aliasing; too much is the #1 cause of VR lag |
+| SteamVR (VRChat only) | Per-app render resolution matched to your GPU and headset, only ever raised in the default mode | Supersampling is the best VR anti-aliasing |
 | Windows (your user only) | VRChat on the high-performance GPU, Game Mode on, background recording off, optimizations for windowed games on | Avoids the wrong GPU on laptops, stops recording overhead, smoother desktop frame pacing |
 | Power plan (desktops) | Balanced or Power saver → High performance | Stops CPU downclocking between frames |
+
+## Memory check
+
+VRChat is usually limited by RAM, not the GPU. Every run shows memory right now: how much is
+free, how much programs have asked for versus what you have (when that's far above your RAM,
+Windows pages to disk and VRChat hitches), how much VRChat and SteamVR use, how much video
+memory has spilled into system RAM, and which background apps use the most, with a fix for each.
+It also checks the page file. See [Memory guide](docs/10-memory.md).
 
 ## Health check
 
@@ -80,6 +96,7 @@ add driver FXAA/MLAA: it blurs text.
 7. [Quest and streamed PCVR](docs/07-quest-pcvr.md)
 8. [Windows](docs/08-windows.md)
 9. [Troubleshooting](docs/09-troubleshooting.md)
+10. [Memory (RAM)](docs/10-memory.md)
 
 ## Advanced
 

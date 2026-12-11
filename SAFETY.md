@@ -27,6 +27,7 @@ Pull requests that add any of the above will be closed.
 - sets four per-user Windows values (GPU preference for VRChat.exe, Game Mode, background recording,
   optimizations for windowed games) and, on desktops, switches the power plan with `powercfg`,
 - saves every old value before changing it, and `-Restore` puts them back,
+- `-FreeMemory` only closes apps you say yes to, one at a time, the same way as clicking their X,
 - supports `-WhatIf` and `-ReportOnly` to preview without changing anything.
 
 It needs no administrator rights and makes no network connections.
