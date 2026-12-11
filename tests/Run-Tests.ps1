@@ -53,7 +53,7 @@ if ($nowVr -ne $beforeVr) { throw "steamvr.vrsettings not restored: $nowVr" }
 
 $out = & $script @common -Yes -SkipWindows -Mode Quality 6>&1 | Out-String
 $app = (Get-Content $vr -Raw | ConvertFrom-Json).'steam.app.438100'
-if (-not $app.PSObject.Properties['resolutionScale'] -or $app.resolutionScale -le 100) { throw "Quality mode did not raise VR resolution: $($app | ConvertTo-Json -Compress)" }
+if ($app.PSObject.Properties['resolutionScale'] -and $app.resolutionScale -gt 100) { throw 'Quality mode raised VR resolution on its own (log GPU time is not reliable)' }
 if ($out -notmatch 'Supersampling') { throw 'supersampling check not reported' }
 & $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk | Out-Null
 $nowVr = Get-Content $vr -Raw | ConvertFrom-Json | ConvertTo-Json -Compress -Depth 10

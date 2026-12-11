@@ -612,14 +612,16 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
 
     if ($lowerAllowed) {
         $msaaDesktop = @('', 'x2', 'x4', 'x8', 'x8')[$tier]
-        $msaaVR = @('', 'x2', 'x4', 'x4', 'x8')[$tier]
+        $msaaVR = @('', 'x2', 'x2', 'x4', 'x4')[$tier]
         $mirror = @('', 'Quarter', 'Half', 'Half', 'Full')[$tier]
         $shadows = @('', 'Low', 'Medium', 'High', 'High')[$tier]
         $pixelLights = @('', 'Low', 'Medium', 'Medium', 'High')[$tier]
     } else {
 
         $msaaDesktop = @('', 'x4', 'x4', 'x8', 'x8')[$tier]
-        $msaaVR = @('', 'x4', 'x4', 'x4', 'x8')[$tier]
+        $msaaVR = @('', 'x2', 'x2', 'x4', 'x4')[$tier]
+
+        if ($GlobalSsPct -ge 140 -and $tier -le 3) { $msaaVR = 'x2' }
         $mirror = @('', 'Full (Half if a mirror drops FPS)', 'Full (Half if a mirror drops FPS)', 'Full', 'Full')[$tier]
         $shadows = 'High'
         $pixelLights = @('', 'Medium', 'Medium', 'High', 'High')[$tier]
@@ -702,20 +704,9 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
 }
 
 function Get-SupersampleBoost($Hw, $Plan, $Mem, $Vlog) {
+
     if ($Mode -ne 'Quality' -or -not $Plan.VrHz) { return $null }
-    if (-not $Vlog -or $Vlog.Samples -le 0 -or $Vlog.CpuMs -le 0) { return $null }
-    $budget = 1000.0 / [math]::Max(60, $Plan.VrHz)
-    if (-not ($Vlog.GpuMs -lt $Vlog.CpuMs * 0.6 -and $Vlog.GpuMs -lt $budget * 0.5)) {
-        return [pscustomobject]@{ Check = [pscustomobject]@{ Status = 'info'; Area = 'Supersampling'; Finding = 'No extra VR resolution: the GPU is already busy in VRChat.'; Fix = 'Turn on MSAA in VRChat instead; it is cheaper than more resolution.' } }
-    }
-    if ($Mem -and $Hw.GpuVramGB -gt 0 -and $Mem.VramUsedGB -ge $Hw.GpuVramGB * 0.8) {
-        return [pscustomobject]@{ Check = [pscustomobject]@{ Status = 'warn'; Area = 'Supersampling'; Finding = ("No extra VR resolution: video memory is {0} of {1} GB full." -f $Mem.VramUsedGB, $Hw.GpuVramGB); Fix = 'More resolution needs more video memory, and when it runs out avatar textures spill into system RAM. Use MSAA x4 in VRChat for smoother edges instead, or run this again with fewer apps open.' } }
-    }
-    $before = $Plan.VrPerApp
-    $new = [int]([math]::Min(500, [math]::Round($before * 1.25 / 5) * 5))
-    $Plan.VrPerApp = $new
-    $Plan.VrTarget = [int]([math]::Round($Plan.GlobalSsPct * $new / 100))
-    return [pscustomobject]@{ Check = [pscustomobject]@{ Status = 'ok'; Area = 'Supersampling'; Finding = ("VR resolution for VRChat raised {0}% -> {1}% to smooth edges: the GPU has room (GPU {2} ms vs CPU {3} ms per frame)." -f $before, $new, $Vlog.GpuMs, $Vlog.CpuMs); Fix = 'If you see stutter that was not there before, run Restore-VRChat.cmd or use the default mode.' } }
+    return [pscustomobject]@{ Check = [pscustomobject]@{ Status = 'info'; Area = 'Supersampling'; Finding = 'VR resolution is not raised automatically.'; Fix = 'To try more, raise it for VRChat in SteamVR > Settings > Video > Per-Application while watching GPU usage in Task Manager; back off if the GPU reaches 90% or more.' } }
 }
 
 $BusyPlayers = 15
@@ -875,14 +866,14 @@ function Get-HealthChecks($Hw, $Plan, $Headset, $Mem, $Vlog) {
 
     if ($Vlog) {
         if ($Vlog.Antialiasing -eq 'disabled') {
-            & $add 'warn' 'Anti-aliasing' 'Anti-aliasing is OFF in VRChat right now. That is why edges look jagged.' "VRChat > Settings > Graphics > Anti-Aliasing: $($Plan.MsaaVR) (or x8 on desktop). Your GPU has room for it."
+            & $add 'warn' 'Anti-aliasing' 'Anti-aliasing is OFF in VRChat right now. That is why edges look jagged.' "VRChat > Settings > Graphics > Anti-Aliasing: start at x2 in VR (x4 on desktop). Go to x4 in VR only if it stays smooth: on top of a high SteamVR resolution (150% or more), x4 can max out the GPU."
         } elseif ($Vlog.Antialiasing) {
             & $add 'ok' 'Anti-aliasing' "VRChat anti-aliasing: $($Vlog.Antialiasing)." ''
         }
         if ($Vlog.Samples -gt 0 -and $Vlog.CpuMs -gt 0) {
             $budget = [math]::Round(1000 / [math]::Max(60, $Plan.VrHz), 1)
             if ($Vlog.GpuMs -lt $Vlog.CpuMs * 0.6) {
-                & $add 'warn' 'Bottleneck' ("VRChat is CPU-limited: in busy instances (~{0} players) each frame takes {1} ms on the CPU but only {2} ms on the GPU. Average {3} FPS, lowest {4}." -f $Vlog.Players, $Vlog.CpuMs, $Vlog.GpuMs, $Vlog.FpsMean, $Vlog.FpsMin) "This is VRChat itself: other players' avatars (bones, physics, animators) run on one CPU thread. Lowering graphics won't help, and your GPU has room to spare, so keep detail high. In instances that busy, about $([int](1000 / [math]::Max($Vlog.CpuMs, 1))) FPS is the ceiling for this CPU (a $($Plan.VrHz) Hz headset wants $budget ms per frame). What helps: the impostor setting, the launch options, free RAM, and a second RAM stick."
+                & $add 'warn' 'Bottleneck' ("VRChat is CPU-limited: in busy instances (~{0} players) each frame takes {1} ms on the CPU but only {2} ms on the GPU. Average {3} FPS, lowest {4}." -f $Vlog.Players, $Vlog.CpuMs, $Vlog.GpuMs, $Vlog.FpsMean, $Vlog.FpsMin) "This is VRChat itself: other players' avatars (bones, physics, animators) run on one CPU thread. Lowering graphics won't help with that part. (The GPU time in VRChat's log leaves out some GPU work, so it does not prove the GPU has room: check GPU usage before adding anti-aliasing or resolution.) In instances that busy, about $([int](1000 / [math]::Max($Vlog.CpuMs, 1))) FPS is the ceiling for this CPU (a $($Plan.VrHz) Hz headset wants $budget ms per frame). What helps: the impostor setting, the launch options, free RAM, and a second RAM stick."
             } else {
                 & $add 'info' 'Bottleneck' ("GPU and CPU are both busy: CPU {0} ms, GPU {1} ms per frame, average {2} FPS." -f $Vlog.CpuMs, $Vlog.GpuMs, $Vlog.FpsMean) 'Here resolution and MSAA do cost frames; -Mode Performance trades some detail for FPS.'
             }
@@ -1140,7 +1131,7 @@ function Invoke-Launch {
 
     $vlog = Get-VRChatLogStats (Get-VRChatDataDir)
     if ($vlog -and $vlog.Antialiasing -eq 'disabled') {
-        Write-Skip 'Anti-aliasing was OFF last session. In VRChat: Settings > Graphics > Anti-Aliasing > x4 (smooth edges, costs little GPU).'
+        Write-Skip 'Anti-aliasing was OFF last session. In VRChat: Settings > Graphics > Anti-Aliasing > x2 in VR (x4 only if it stays smooth).'
         $notes++
     } elseif ($vlog -and $vlog.Antialiasing) {
         Write-Ok "Anti-aliasing: $($vlog.Antialiasing)"

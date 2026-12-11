@@ -41,9 +41,7 @@ launch options, frame pacing and streaming. If you *want* to trade detail for FP
 
 - `Optimize-VRChat.cmd -Mode Performance`: lower resolution and graphics.
 - `Optimize-VRChat.cmd -Mode Memory`: stricter avatar limits to save RAM.
-- `Optimize-VRChat.cmd -Mode Quality`: aim higher. When VRChat is CPU-limited and your GPU has
-  room (and video memory isn't nearly full), it also raises VRChat's VR render resolution by up
-  to 25% for smoother edges. `-ReportOnly`: just show the report.
+- `Optimize-VRChat.cmd -Mode Quality`: aim higher on the settings it recommends. `-ReportOnly`: just show the report.
 
 ## What it changes for you
 

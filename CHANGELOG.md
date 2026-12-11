@@ -14,8 +14,8 @@
   flags, only while Steam is closed, byte-identical restore). No longer touches the clipboard.
 - `Launch-VRChat.cmd`: quick check (launch options, anti-aliasing, free RAM), then starts VRChat
   through Steam. Never touches the VRChat process.
-- `-Mode Quality`: when VRChat is CPU-limited and the GPU has room, raises VRChat's VR render
-  resolution by up to 25% for anti-aliasing, unless video memory is 80%+ full.
+- Anti-aliasing advice is now x2 first in VR. The GPU time in VRChat's log understates real GPU
+  load, so the tool no longer says the GPU has room and never raises VR resolution on its own.
 - Windows graphics value for VRChat.exe only now also turns on optimizations for windowed games
   (flip-model presentation) for VRChat, replacing the old Windows-wide switch.
 - New tip: turn off the Steam overlay for VRChat if you never use it.
