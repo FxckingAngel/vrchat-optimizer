@@ -22,11 +22,14 @@ param(
     [Parameter(ParameterSetName = 'Optimize')]
     [switch]$NoOpen,
 
-    [Parameter(ParameterSetName = 'FreeMemory', Mandatory = $true)]
-    [switch]$FreeMemory,
-
     [Parameter(ParameterSetName = 'Restore', Mandatory = $true)]
     [switch]$Restore,
+
+    [Parameter(ParameterSetName = 'Launch', Mandatory = $true)]
+    [switch]$Launch,
+
+    [Parameter(ParameterSetName = 'Launch')]
+    [switch]$NoStart,
 
     [string]$ConfigDir,
     [string]$SteamPath,
@@ -43,7 +46,7 @@ trap {
     exit 1
 }
 
-$ToolVersion = '3.2.0'
+$ToolVersion = '3.3.0'
 $VRChatAppId = '438100'
 $OnWindows = ($env:OS -eq 'Windows_NT')
 $PowerPlans = @{
@@ -330,29 +333,6 @@ function Get-MemorySnapshot {
     return [pscustomobject]$snap
 }
 
-function Invoke-FreeMemory {
-    if (-not $OnWindows) { throw '-FreeMemory only works on Windows.' }
-    Write-Title 'Free memory before VR'
-    $snap = Get-MemorySnapshot
-    Write-Host ("  RAM available now: {0} GB of {1} GB" -f $snap.AvailableGB, $snap.TotalGB)
-    if (@($snap.Apps).Count -eq 0) { Write-Host '  No large background apps found.' -ForegroundColor Green; return }
-    Write-Host '  Each app is closed like clicking its X, so it can ask you to save. Nothing is force-killed.'
-    foreach ($a in $snap.Apps) {
-        $answer = Read-Host ("  Close {0} ({1} MB)? [y/N]" -f $a.Name, $a.PrivateMB)
-        if ($answer -notmatch '^(y|yes)$') { continue }
-        $closed = 0
-        foreach ($p in (Get-Process -Name $a.Name -ErrorAction SilentlyContinue)) {
-            if ($p.MainWindowHandle -ne 0 -and $p.CloseMainWindow()) { $closed++ }
-        }
-        if ($closed -gt 0) { Write-Ok "$($a.Name): asked to close." }
-        else { Write-Skip "$($a.Name) has no window to close (it may live in the tray). Close it from its tray icon." }
-    }
-    Start-Sleep -Seconds 3
-    $after = Get-MemorySnapshot
-    Write-Host ''
-    Write-Host ("  RAM available: {0} GB -> {1} GB" -f $snap.AvailableGB, $after.AvailableGB) -ForegroundColor Green
-}
-
 function Get-HeadsetInfo($SteamVRSettings) {
     $info = [pscustomobject]@{ Model = $null; Driver = $null; Hz = $null; Streamer = $null; CurrentPerApp = 100 }
     $vrcApp = Get-JsonProp $SteamVRSettings "steam.app.$VRChatAppId"
@@ -448,6 +428,126 @@ function Get-IntelPCoreMask($Hw) {
     if ($cores -le 0 -or $threads -le $cores -or $threads -eq 2 * $cores) { return $null }
     $pThreads = 2 * ($threads - $cores)
     return ('{0:X}' -f ([int64][math]::Pow(2, $pThreads) - 1))
+}
+
+function Get-SteamLocalConfigPath([string]$SteamRoot) {
+    if (-not $SteamRoot) { return $null }
+    $ud = Join-Path $SteamRoot 'userdata'
+    if (-not (Test-Path -LiteralPath $ud)) { return $null }
+    $active = $null
+    if ($OnWindows -and -not $SteamPath) {
+        $ap = Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam\ActiveProcess' -ErrorAction SilentlyContinue
+        if ($ap -and ($ap.PSObject.Properties.Name -contains 'ActiveUser') -and $ap.ActiveUser) { $active = [string]$ap.ActiveUser }
+    }
+    if ($active) {
+        $f = Join-Path $ud "$active\config\localconfig.vdf"
+        if (Test-Path -LiteralPath $f) { return $f }
+    }
+    $f = Get-ChildItem -Path (Join-Path $ud '*\config\localconfig.vdf') -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($f) { return $f.FullName }
+    return $null
+}
+
+function Find-VdfAppBlock([string[]]$Lines, [string]$AppId) {
+
+    $stack = New-Object System.Collections.Generic.List[string]
+    $pending = $null
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $t = $Lines[$i].Trim()
+        if ($t -eq '{') {
+            $stack.Add([string]$pending); $pending = $null
+            $path = ($stack -join '/').ToLowerInvariant()
+            if ($path -like "*/software/valve/steam/apps/$AppId") {
+                $depth = $stack.Count; $level = 0; $launch = -1
+                for ($j = $i + 1; $j -lt $Lines.Count; $j++) {
+                    $u = $Lines[$j].Trim()
+                    if ($u -eq '{') { $level++ }
+                    elseif ($u -eq '}') { if ($level -eq 0) { return @{ Open = $i; Close = $j; Depth = $depth; Launch = $launch } }; $level-- }
+                    elseif ($level -eq 0 -and $u -match '^"LaunchOptions"\s') { $launch = $j }
+                }
+                return $null
+            }
+        } elseif ($t -eq '}') {
+            if ($stack.Count -gt 0) { $stack.RemoveAt($stack.Count - 1) }
+        } elseif ($t -match '^"([^"]*)"\s*$') {
+            $pending = $Matches[1]
+        }
+    }
+    return $null
+}
+
+function Get-VdfValue([string]$Line) {
+    if ($Line -match '^\s*"LaunchOptions"\s+"((?:[^"\\]|\\.)*)"') { return ($Matches[1] -replace '\\"', '"' -replace '\\\\', '\') }
+    return ''
+}
+
+function Merge-LaunchOptions([string]$Current, [string]$Wanted) {
+    $result = $Current.Trim()
+    foreach ($flag in ($Wanted -split '\s+' | Where-Object { $_ })) {
+        $key = ($flag -split '=')[0]
+        if ($result -notmatch ('(^|\s)' + [regex]::Escape($key) + '(=|\s|$)')) { $result = ($result + ' ' + $flag).Trim() }
+    }
+    return $result
+}
+
+function Test-SteamRunning {
+    if ($SteamPath -or -not $OnWindows) { return $false }
+    return [bool](Get-Process -Name 'steam' -ErrorAction SilentlyContinue)
+}
+
+function Read-TextFileLines([string]$Path) {
+
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    $text = (New-Object System.Text.UTF8Encoding($false)).GetString($bytes, $(if ($bom) { 3 } else { 0 }), $bytes.Length - $(if ($bom) { 3 } else { 0 }))
+    $newline = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $final = $text.EndsWith("`n")
+    if ($final) { $text = $text.Substring(0, $text.Length - $newline.Length) }
+    $lines = New-Object 'System.Collections.Generic.List[string]'
+    if ($text.Length -gt 0 -or -not $final) { foreach ($l in ($text -split [regex]::Escape($newline))) { $lines.Add($l) } }
+    return [pscustomobject]@{ Lines = $lines; NewLine = $newline; FinalNewLine = $final; Bom = $bom }
+}
+
+function Write-TextFileLines([string]$Path, $File) {
+    $text = [string]::Join($File.NewLine, $File.Lines.ToArray())
+    if ($File.FinalNewLine) { $text += $File.NewLine }
+    [System.IO.File]::WriteAllText($Path, $text, (New-Object System.Text.UTF8Encoding([bool]$File.Bom)))
+}
+
+function Set-SteamLaunchOptionsTracked($Manifest, [string]$Path, [string]$NewValue) {
+    $file = Read-TextFileLines $Path
+    $lines = $file.Lines
+    $b = Find-VdfAppBlock $lines.ToArray() $VRChatAppId
+    if (-not $b) { throw "VRChat's entry was not found in $Path. Launch VRChat from Steam once, then try again." }
+    $old = $null; $existed = $false; $raw = $null
+    if ($b.Launch -ge 0) { $existed = $true; $raw = $lines[$b.Launch]; $old = Get-VdfValue $raw }
+    $Manifest.SteamLaunch = [pscustomobject]@{ Path = $Path; Existed = $existed; Value = $old; RawLine = $raw }
+    Save-Manifest $Manifest $script:backupDir
+    Copy-Item -LiteralPath $Path -Destination (Join-Path $script:backupDir 'localconfig.vdf.bak') -Force
+    $escaped = $NewValue -replace '\\', '\\\\' -replace '"', '\"'
+    $newLine = ("`t" * $b.Depth) + '"LaunchOptions"' + "`t`t" + '"' + $escaped + '"'
+    if ($existed) { $lines[$b.Launch] = $newLine } else { $lines.Insert($b.Open + 1, $newLine) }
+    $tmp = "$Path.tmp-vrcopt"
+    Write-TextFileLines $tmp $file
+    if (-not (Find-VdfAppBlock ((Read-TextFileLines $tmp).Lines.ToArray()) $VRChatAppId)) { Remove-Item -LiteralPath $tmp; throw 'Steam file check failed; nothing was changed.' }
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+function Restore-SteamLaunchOptions($Record) {
+    $file = Read-TextFileLines $Record.Path
+    $lines = $file.Lines
+    $b = Find-VdfAppBlock $lines.ToArray() $VRChatAppId
+    if (-not $b) { return }
+    if ($Record.Existed) {
+        if ($Record.RawLine) { $newLine = [string]$Record.RawLine } else {
+            $escaped = ([string]$Record.Value) -replace '\\', '\\\\' -replace '"', '\"'
+            $newLine = ("`t" * $b.Depth) + '"LaunchOptions"' + "`t`t" + '"' + $escaped + '"'
+        }
+        if ($b.Launch -ge 0) { $lines[$b.Launch] = $newLine } else { $lines.Insert($b.Open + 1, $newLine) }
+    } elseif ($b.Launch -ge 0) {
+        $lines.RemoveAt($b.Launch)
+    }
+    Write-TextFileLines $Record.Path $file
 }
 
 function Get-GpuTier([string]$Name, [int]$VramGB) {
@@ -575,7 +675,8 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
     $pMask = Get-IntelPCoreMask $Hw
     $launch += '--process-priority=1'
     $launch += '--main-thread-priority=1'
-    if ($pMask) { $launch += "--affinity=$pMask"; $affinityNote = 'keeps VRChat on the Performance cores, so Windows can''t move it to the slower E-cores when the VRChat window isn''t focused (common in VR)' }
+
+    if ($false) { }
     elseif ($Hw.CpuName -match '(7950X3D|9950X3D)') { $launch += '--affinity=FFFF'; $affinityNote = 'keeps VRChat on the 3D V-Cache cores' }
     elseif ($Hw.CpuName -match '(7900X3D|9900X3D)') { $launch += '--affinity=FFF'; $affinityNote = 'keeps VRChat on the 3D V-Cache cores' }
 
@@ -589,6 +690,23 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
         Dsr = $dsr; VrHz = $hz; VrHzRec = $vrHzRec; VrTarget = $target; VrPerApp = [int]$perApp; GlobalSsPct = $GlobalSsPct
         Launch = ($launch -join ' '); AffinityNote = $affinityNote
     }
+}
+
+function Get-SupersampleBoost($Hw, $Plan, $Mem, $Vlog) {
+    if ($Mode -ne 'Quality' -or -not $Plan.VrHz) { return $null }
+    if (-not $Vlog -or $Vlog.Samples -le 0 -or $Vlog.CpuMs -le 0) { return $null }
+    $budget = 1000.0 / [math]::Max(60, $Plan.VrHz)
+    if (-not ($Vlog.GpuMs -lt $Vlog.CpuMs * 0.6 -and $Vlog.GpuMs -lt $budget * 0.5)) {
+        return [pscustomobject]@{ Check = [pscustomobject]@{ Status = 'info'; Area = 'Supersampling'; Finding = 'No extra VR resolution: the GPU is already busy in VRChat.'; Fix = 'Turn on MSAA in VRChat instead; it is cheaper than more resolution.' } }
+    }
+    if ($Mem -and $Hw.GpuVramGB -gt 0 -and $Mem.VramUsedGB -ge $Hw.GpuVramGB * 0.8) {
+        return [pscustomobject]@{ Check = [pscustomobject]@{ Status = 'warn'; Area = 'Supersampling'; Finding = ("No extra VR resolution: video memory is {0} of {1} GB full." -f $Mem.VramUsedGB, $Hw.GpuVramGB); Fix = 'More resolution needs more video memory, and when it runs out avatar textures spill into system RAM. Use MSAA x4 in VRChat for smoother edges instead, or run this again with fewer apps open.' } }
+    }
+    $before = $Plan.VrPerApp
+    $new = [int]([math]::Min(500, [math]::Round($before * 1.25 / 5) * 5))
+    $Plan.VrPerApp = $new
+    $Plan.VrTarget = [int]([math]::Round($Plan.GlobalSsPct * $new / 100))
+    return [pscustomobject]@{ Check = [pscustomobject]@{ Status = 'ok'; Area = 'Supersampling'; Finding = ("VR resolution for VRChat raised {0}% -> {1}% to smooth edges: the GPU has room (GPU {2} ms vs CPU {3} ms per frame)." -f $before, $new, $Vlog.GpuMs, $Vlog.CpuMs); Fix = 'If you see stutter that was not there before, run Restore-VRChat.cmd or use the default mode.' } }
 }
 
 function Get-HealthChecks($Hw, $Plan, $Headset, $Mem, $Vlog) {
@@ -656,7 +774,7 @@ function Get-HealthChecks($Hw, $Plan, $Headset, $Mem, $Vlog) {
             & $add 'ok' 'Memory pressure' ("{0} GB committed on {1} GB of RAM." -f $Mem.CommittedGB, $Mem.TotalGB) ''
         }
         if ($Mem.AvailableGB -gt 0 -and $Mem.AvailableGB -lt 2.5) {
-            & $add 'warn' 'Free RAM' "Only $($Mem.AvailableGB) GB of RAM free right now." 'Run Free-Memory.cmd before VR to close what you don''t need.'
+            & $add 'warn' 'Free RAM' "Only $($Mem.AvailableGB) GB of RAM free right now." 'Closing apps you don''t need before VR gives VRChat room. This tool leaves other apps alone; the list below shows the biggest ones.'
         }
         if ($Mem.PageFileGB -eq 0) {
             & $add 'warn' 'Page file' 'No page file.' 'VRChat can crash when RAM runs out. Set it back to "System managed size" in System > About > Advanced system settings > Performance > Advanced > Virtual memory.'
@@ -685,7 +803,7 @@ function Get-HealthChecks($Hw, $Plan, $Headset, $Mem, $Vlog) {
         if ($Hw.IsLaptop) {
             & $add 'info' 'Power plan' "$($Hw.PowerPlanName)." 'On a laptop, plug in and pick Best performance (Settings > System > Power) before playing.'
         } else {
-            & $add 'fix' 'Power plan' "$($Hw.PowerPlanName)." 'This tool switches it to High performance (reversible).'
+            & $add 'info' 'Power plan' "$($Hw.PowerPlanName)." 'This tool does not change it (it only touches VRChat). High performance can help; that is your call.'
         }
     } elseif ($Hw.PowerPlanName) {
         & $add 'ok' 'Power plan' "$($Hw.PowerPlanName)." ''
@@ -763,7 +881,7 @@ function Save-Manifest($Manifest, [string]$Dir) {
 function New-Manifest {
     return [pscustomobject]@{
         Created = (Get-Date).ToString('s'); Tool = "VRChat Optimizer $ToolVersion"
-        Config = $null; SteamVR = $null; Registry = @(); PowerPlan = $null
+        Config = $null; SteamVR = $null; Registry = @(); PowerPlan = $null; SteamLaunch = $null
     }
 }
 
@@ -832,6 +950,57 @@ function Set-PowerPlanTracked($Manifest, [string]$OldGuid, [string]$NewGuid) {
     if ($LASTEXITCODE -ne 0) { throw "powercfg could not switch the power plan (exit code $LASTEXITCODE)." }
 }
 
+function Invoke-Launch {
+    Write-Title "VRChat Launcher $ToolVersion - quick check"
+    $notes = 0
+    $steamRoot = Get-SteamRoot
+    if (-not $steamRoot) { throw 'Steam was not found. Install Steam and VRChat first.' }
+
+    if ($OnWindows -and -not $SteamPath -and (Get-Process -Name 'VRChat' -ErrorAction SilentlyContinue)) {
+        Write-Skip 'VRChat is already running.'
+        return
+    }
+
+    $lc = Get-SteamLocalConfigPath $steamRoot
+    $cur = $null
+    if ($lc) {
+        $lines = (Read-TextFileLines $lc).Lines.ToArray()
+        $b = Find-VdfAppBlock $lines $VRChatAppId
+        if ($b -and $b.Launch -ge 0) { $cur = Get-VdfValue $lines[$b.Launch] }
+    }
+    if ($cur -and $cur -match '--process-priority' -and $cur -match '--main-thread-priority') {
+        Write-Ok "Launch options: $cur"
+    } else {
+        Write-Skip 'Optimized launch options are not set yet. Close Steam and run Optimize-VRChat.cmd once.'
+        $notes++
+    }
+
+    $vlog = Get-VRChatLogStats (Get-VRChatDataDir)
+    if ($vlog -and $vlog.Antialiasing -eq 'disabled') {
+        Write-Skip 'Anti-aliasing was OFF last session. In VRChat: Settings > Graphics > Anti-Aliasing > x4 (smooth edges, costs little GPU).'
+        $notes++
+    } elseif ($vlog -and $vlog.Antialiasing) {
+        Write-Ok "Anti-aliasing: $($vlog.Antialiasing)"
+    }
+
+    $mem = Get-MemorySnapshot
+    if ($mem -and $mem.TotalGB -gt 0) {
+        if ($mem.AvailableGB -lt 3) {
+            $top = @($mem.Apps | Select-Object -First 3 | ForEach-Object { "$($_.Name) $([math]::Round($_.PrivateMB / 1024, 1)) GB" }) -join ', '
+            Write-Skip ("Only {0} GB RAM free. Biggest apps open: {1}. Closing some before VRChat avoids hitches." -f $mem.AvailableGB, $top)
+            $notes++
+        } else {
+            Write-Ok ("{0} GB RAM free" -f $mem.AvailableGB)
+        }
+    }
+
+    if ($NoStart) { Write-Host ''; Write-Host "  Checks done ($notes note(s)). Not starting VRChat (-NoStart)."; return }
+    Write-Host ''
+    Write-Host '  Starting VRChat through Steam...' -ForegroundColor Cyan
+    Start-Process "steam://rungameid/$VRChatAppId"
+    Write-Ok 'Handed off to Steam. This window can be closed.'
+}
+
 function Invoke-Restore {
     $root = Get-BackupRoot
     $latest = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
@@ -882,6 +1051,16 @@ function Invoke-Restore {
         if ($r.Existed) { New-ItemProperty -Path $r.Key -Name $r.Name -Value $r.Value -PropertyType $r.Kind -Force | Out-Null }
         else { Remove-ItemProperty -Path $r.Key -Name $r.Name -ErrorAction SilentlyContinue }
         Write-Ok "Windows setting restored: $($r.Name)"
+    }
+
+    if ((Test-JsonProp $m 'SteamLaunch') -and $m.SteamLaunch) {
+        if (Test-SteamRunning) {
+            Write-Skip 'Steam is running. Close Steam (Steam > Exit) and run -Restore again to restore VRChat''s launch options.'
+            $partial = $true
+        } else {
+            Restore-SteamLaunchOptions $m.SteamLaunch
+            Write-Ok 'VRChat launch options in Steam restored.'
+        }
     }
 
     if ((Test-JsonProp $m 'PowerPlan') -and $m.PowerPlan) {
@@ -963,7 +1142,7 @@ table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px 10px
         if (@($Mem.Apps).Count -gt 0) {
             [void]$sb.Append('<div class="card"><table><tr><th>App</th><th>RAM</th><th>What to do</th></tr>')
             foreach ($a in $Mem.Apps) { [void]$sb.Append("<tr><td>$(ConvertTo-HtmlText $a.Name)</td><td>$($a.PrivateMB) MB</td><td>$(ConvertTo-HtmlText $a.Tip)</td></tr>") }
-            [void]$sb.Append('</table><p class="k">Free-Memory.cmd closes these for you, asking first for each one.</p></div>')
+            [void]$sb.Append('</table><p class="k">Closing what you don''t need before VR frees this memory. This tool never closes apps.</p></div>')
         }
     }
 
@@ -997,7 +1176,7 @@ table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px 10px
 }
 
 if ($Restore) { Invoke-Restore; return }
-if ($FreeMemory) { Invoke-FreeMemory; return }
+if ($Launch) { Invoke-Launch; return }
 
 $dataDir = Get-VRChatDataDir
 $configPath = Join-Path $dataDir 'config.json'
@@ -1051,6 +1230,9 @@ $mem = Get-MemorySnapshot
 $vlog = Get-VRChatLogStats $dataDir
 if ($vlog -and $vlog.Samples -gt 0 -and $vlog.CpuMs -gt 11.1 -and $plan.VrHz -ge 120) { $plan.VrHzRec = $plan.VrHz }
 $checks = Get-HealthChecks $hw $plan $headset $mem $vlog
+
+$aa = Get-SupersampleBoost $hw $plan $mem $vlog
+if ($aa) { $checks.Add($aa.Check) }
 if ($vlog -and $vlog.Samples -gt 0) {
     Write-Title "VRChat's own numbers (from its log)"
     Write-Item 'Busy instances' ("~{0} players, {1} visible" -f $vlog.Players, $vlog.Visible)
@@ -1064,7 +1246,7 @@ if ($mem) {
     if ($mem.VRChatPrivateGB -gt 0) { Write-Item 'VRChat' ("{0} GB ({1} GB in RAM)" -f $mem.VRChatPrivateGB, $mem.VRChatWorkingGB) }
     Write-Item 'Video memory' ("{0} GB used, {1} GB spilled into RAM" -f $mem.VramUsedGB, $mem.VramSharedGB)
     foreach ($a in $mem.Apps) { Write-Host ("    {0,-22} {1,6} MB  {2}" -f $a.Name, $a.PrivateMB, $a.Tip) }
-    if ($mem.FreeableMB -gt 0) { Write-Host ("  Closing these could free about {0} GB. Free-Memory.cmd does it, asking first." -f [math]::Round($mem.FreeableMB / 1024, 1)) -ForegroundColor Cyan }
+    if ($mem.FreeableMB -gt 0) { Write-Host ("  Closing these yourself could free about {0} GB." -f [math]::Round($mem.FreeableMB / 1024, 1)) -ForegroundColor Cyan }
 }
 
 Write-Title 'Health check'
@@ -1111,21 +1293,20 @@ if ($doWindows) {
         $st = if ($cur -eq 'GpuPreference=2;') { 'unchanged' } else { 'planned' }
         Add-Change 'win.gpu' 'Windows' 'Graphics card for VRChat' $before 'High performance' $st
     }
-    $gm = Get-RegistryValue 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled'
-    if ($gm -eq 0) { Add-Change 'win.gamemode' 'Windows' 'Game Mode' 'Off' 'On' }
-    else { Add-Change 'win.gamemode' 'Windows' 'Game Mode' 'On' 'On' 'unchanged' }
-    $hc = Get-RegistryValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'HistoricalCaptureEnabled'
-    if ($hc -eq 0) { Add-Change 'win.capture' 'Windows' 'Background recording' 'Off' 'Off' 'unchanged' }
-    else { Add-Change 'win.capture' 'Windows' 'Background recording' 'On' 'Off' }
-    $dxCur = Get-RegistryValue $dxKey 'DirectXUserGlobalSettings'
-    if ($dxCur -match 'SwapEffectUpgradeEnable=1') { Add-Change 'win.swap' 'Windows' 'Optimizations for windowed games' 'On' 'On' 'unchanged' }
-    else { Add-Change 'win.swap' 'Windows' 'Optimizations for windowed games' 'Default' 'On' 'planned' 'smoother frame pacing on desktop' }
-    $highPlan = ($hw.PowerPlanGuid -eq $PowerPlans.High) -or ($hw.PowerPlanName -match 'High|Ultimate')
-    if ($hw.PowerPlanGuid -and -not $highPlan) {
-        if ($hw.IsLaptop) { Add-Change 'win.power' 'Windows' 'Power plan' $hw.PowerPlanName $hw.PowerPlanName 'unchanged' 'laptop: switch manually when plugged in' }
-        else { Add-Change 'win.power' 'Windows' 'Power plan' $hw.PowerPlanName 'High performance' }
-    } elseif ($hw.PowerPlanName) {
-        Add-Change 'win.power' 'Windows' 'Power plan' $hw.PowerPlanName $hw.PowerPlanName 'unchanged'
+
+}
+
+$localCfg = Get-SteamLocalConfigPath $steamRoot
+$launchTarget = $null
+if ($localCfg -and $plan.Launch) {
+    $lcLines = [System.IO.File]::ReadAllLines($localCfg)
+    $blk = Find-VdfAppBlock $lcLines $VRChatAppId
+    if ($blk) {
+        $curLaunch = if ($blk.Launch -ge 0) { Get-VdfValue $lcLines[$blk.Launch] } else { '' }
+        $launchTarget = Merge-LaunchOptions $curLaunch $plan.Launch
+        $beforeText = if ($curLaunch) { $curLaunch } else { '(none)' }
+        $st = if ($launchTarget -eq $curLaunch.Trim()) { 'unchanged' } else { 'planned' }
+        Add-Change 'steam.launch' 'Steam (VRChat only)' 'VRChat launch options' $beforeText $launchTarget $st 'official VRChat flags'
     }
 }
 
@@ -1240,26 +1421,21 @@ if (Test-Planned 'steamvr') {
     }
 }
 
+if (Test-Planned 'steam.launch') {
+    if (Test-SteamRunning) {
+        Set-ChangeStatus 'steam.launch' 'skipped' 'close Steam (Steam > Exit) and run again'
+        Write-Skip 'Steam is running, so VRChat''s launch options were not written (Steam would overwrite them). Exit Steam and run this again.'
+    } elseif ($PSCmdlet.ShouldProcess($localCfg, "Set VRChat launch options to: $launchTarget")) {
+        Set-SteamLaunchOptionsTracked $manifest $localCfg $launchTarget
+        Set-ChangeStatus 'steam.launch' 'applied'
+        Write-Ok "VRChat launch options set in Steam: $launchTarget"
+    }
+}
+
 if ($doWindows) {
     if ((Test-Planned 'win.gpu') -and $PSCmdlet.ShouldProcess($vrchatExe, 'Use high-performance GPU')) {
         Set-RegistryValueTracked $manifest $dxKey $vrchatExe 'GpuPreference=2;' 'String'
         Set-ChangeStatus 'win.gpu' 'applied'; Write-Ok 'VRChat set to use the high-performance GPU.'
-    }
-    if ((Test-Planned 'win.gamemode') -and $PSCmdlet.ShouldProcess('Game Mode', 'Turn on')) {
-        Set-RegistryValueTracked $manifest 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled' 1 'DWord'
-        Set-ChangeStatus 'win.gamemode' 'applied'; Write-Ok 'Game Mode on.'
-    }
-    if ((Test-Planned 'win.capture') -and $PSCmdlet.ShouldProcess('Background recording', 'Turn off')) {
-        Set-RegistryValueTracked $manifest 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'HistoricalCaptureEnabled' 0 'DWord'
-        Set-ChangeStatus 'win.capture' 'applied'; Write-Ok 'Background recording off.'
-    }
-    if ((Test-Planned 'win.swap') -and $PSCmdlet.ShouldProcess('Optimizations for windowed games', 'Turn on')) {
-        Set-RegistryValueTracked $manifest $dxKey 'DirectXUserGlobalSettings' (Get-MergedDxSettings (Get-RegistryValue $dxKey 'DirectXUserGlobalSettings')) 'String'
-        Set-ChangeStatus 'win.swap' 'applied'; Write-Ok 'Optimizations for windowed games on.'
-    }
-    if ((Test-Planned 'win.power') -and $PSCmdlet.ShouldProcess('Power plan', 'Switch to High performance')) {
-        Set-PowerPlanTracked $manifest $hw.PowerPlanGuid $PowerPlans.High
-        Set-ChangeStatus 'win.power' 'applied'; Write-Ok 'Power plan set to High performance.'
     }
 }
 
@@ -1268,9 +1444,6 @@ if (-not $WhatIfPreference) {
     $reportPath = Join-Path $backupDir 'report.html'
     New-HtmlReport $reportPath $hw $headset $plan $changes $checks $manual $vrAdvice $true $mem $vlog
     $manual | ForEach-Object { '{0} | {1}: {2}' -f $_.Where, $_.Setting, $_.Value } | Set-Content -LiteralPath (Join-Path $backupDir 'recommendations.txt') -Encoding UTF8
-    if ($plan.Launch -and $OnWindows) {
-        try { Set-Clipboard -Value $plan.Launch; Write-Ok 'Recommended launch options copied to the clipboard.' } catch { Write-Skip 'Could not use the clipboard.' }
-    }
     Write-Host ''
     Write-Host 'Done. Start VRChat to use the new settings.' -ForegroundColor Green
     Write-Host "Report: $reportPath"

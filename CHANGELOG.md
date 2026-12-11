@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.3.0 (2026-12-11)
+
+- VRChat only: the optimizer no longer changes the power plan, Game Mode, background recording or
+  windowed-game optimizations, and no longer closes other apps (`Free-Memory.cmd` removed).
+  Restore still undoes those changes from older backups.
+- Writes VRChat's official launch options straight into Steam for VRChat only (keeps your own
+  flags, only while Steam is closed, byte-identical restore). No longer touches the clipboard.
+- `Launch-VRChat.cmd`: quick check (launch options, anti-aliasing, free RAM), then starts VRChat
+  through Steam. Never touches the VRChat process.
+- `-Mode Quality`: when VRChat is CPU-limited and the GPU has room, raises VRChat's VR render
+  resolution by up to 25% for anti-aliasing, unless video memory is 80%+ full.
+- Intel hybrid CPUs: `--affinity` is no longer set by default, so VRChat can use every core.
+
 ## 3.2.0 (2026-12-11)
 
 - Reads VRChat's own log (read-only): FPS, CPU vs GPU time per frame in busy instances, anti-aliasing

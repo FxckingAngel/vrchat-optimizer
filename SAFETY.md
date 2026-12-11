@@ -24,10 +24,13 @@ Pull requests that add any of the above will be closed.
 - writes only documented keys to VRChat's `config.json`,
 - sets `resolutionScale` for VRChat in SteamVR's own settings file (`steamvr.vrsettings`),
   only when SteamVR is closed,
-- sets four per-user Windows values (GPU preference for VRChat.exe, Game Mode, background recording,
-  optimizations for windowed games) and, on desktops, switches the power plan with `powercfg`,
+- sets VRChat's launch options in Steam (official VRChat flags only, VRChat's entry only, only
+  while Steam is closed),
+- sets one per-user Windows value: the GPU preference for VRChat.exe. It does not change the power
+  plan or any other Windows-wide setting, and never closes or changes other apps,
 - saves every old value before changing it, and `-Restore` puts them back,
-- `-FreeMemory` only closes apps you say yes to, one at a time, the same way as clicking their X,
+- `Launch-VRChat.cmd` only reads (launch options, VRChat's log, free RAM), then asks Steam to start
+  VRChat (`steam://rungameid/438100`). It never opens, injects into or watches the VRChat process,
 - supports `-WhatIf` and `-ReportOnly` to preview without changing anything.
 
 It needs no administrator rights and makes no network connections.

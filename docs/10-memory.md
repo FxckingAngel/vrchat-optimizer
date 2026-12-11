@@ -9,7 +9,8 @@ These fixes keep every graphics setting where it is.
 
 ## 1. Free RAM before you play
 
-Run **`Free-Memory.cmd`** (or check the "Memory right now" part of the report). The usual big
+Check the "Memory right now" part of the report (the optimizer only lists apps; it never closes
+them). The usual big
 users are browsers (often 2-4 GB), desktop AI and chat apps, a second Discord client, Steam's
 built-in browser window, wallpaper apps and RGB software. Closing them can free 5-10 GB,
 which is more than any setting can give back.

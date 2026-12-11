@@ -1,0 +1,27 @@
+"UserLocalConfigStore"
+{
+	"Software"
+	{
+		"Valve"
+		{
+			"Steam"
+			{
+				"apps"
+				{
+					"250820"
+					{
+						"LaunchOptions"		"-other"
+					}
+					"438100"
+					{
+						"LastPlayed"		"1"
+						"perfreporting"
+						{
+							"weekstart"		"1"
+						}
+					}
+				}
+			}
+		}
+	}
+}

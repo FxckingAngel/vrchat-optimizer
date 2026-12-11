@@ -19,16 +19,23 @@ Easy Anti-Cheat, so using this can't get your account banned. See [SAFETY.md](SA
 
 **Undo everything:** double-click **`Restore-VRChat.cmd`**.
 
-**Before a VR session:** double-click **`Free-Memory.cmd`**. It lists the apps using the most
-RAM and asks before closing each one (like clicking X, so nothing loses unsaved work).
+**Every time you play:** start VRChat with **`Launch-VRChat.cmd`**. It does a quick check
+(optimized launch options in place, anti-aliasing on, enough free RAM), then starts VRChat
+through Steam. It never touches the VRChat process, so EAC sees a normal launch.
+
+**VRChat only.** The tool changes VRChat's settings and nothing else: no power plan, no
+Windows-wide tweaks, and it never closes or changes your other apps. It tells you about them
+in the report, and what to do is up to you.
 
 **High detail by default.** The optimizer never lowers render resolution, graphics settings or
 avatar limits on its own. It finds performance elsewhere: memory, background apps, cache,
-frame pacing, power and streaming. If you *want* to trade detail for FPS, it's opt-in:
+launch options, frame pacing and streaming. If you *want* to trade detail for FPS, it's opt-in:
 
 - `Optimize-VRChat.cmd -Mode Performance`: lower resolution and graphics.
 - `Optimize-VRChat.cmd -Mode Memory`: stricter avatar limits to save RAM.
-- `Optimize-VRChat.cmd -Mode Quality`: aim higher. `-ReportOnly`: just show the report.
+- `Optimize-VRChat.cmd -Mode Quality`: aim higher. When VRChat is CPU-limited and your GPU has
+  room (and video memory isn't nearly full), it also raises VRChat's VR render resolution by up
+  to 25% for smoother edges. `-ReportOnly`: just show the report.
 
 ## What it changes for you
 
@@ -36,8 +43,8 @@ frame pacing, power and streaming. If you *want* to trade detail for FPS, it's o
 |---|---|---|
 | VRChat `config.json` | Bigger download cache (sized to your free disk), 4K photos | Fewer re-downloads and hitches when people load in |
 | SteamVR (VRChat only) | Per-app render resolution matched to your GPU and headset, only ever raised in the default mode | Supersampling is the best VR anti-aliasing |
-| Windows (your user only) | VRChat on the high-performance GPU, Game Mode on, background recording off, optimizations for windowed games on | Avoids the wrong GPU on laptops, stops recording overhead, smoother desktop frame pacing |
-| Power plan (desktops) | Balanced or Power saver → High performance | Stops CPU downclocking between frames |
+| Steam (VRChat only) | VRChat's launch options: `--fps=<your refresh>` above 90 Hz, `--process-priority=1`, `--main-thread-priority=1`. Your own flags are kept. Only while Steam is closed | Official VRChat flags: VRChat gets CPU time first and isn't capped at 90 FPS |
+| Windows graphics setting for VRChat.exe | High-performance GPU | Avoids the wrong GPU on laptops |
 
 ## Memory check
 
@@ -68,8 +75,8 @@ Every old value is saved first to `%LOCALAPPDATA%\VRChatOptimizer\backups\<date>
 - **NVIDIA / AMD driver profile** settings for VRChat.
 - **Headset and streaming** settings: refresh rate, plus codec and bitrate for Steam Link,
   Virtual Desktop or Quest Link based on your GPU (AV1 where both GPU and headset support it).
-- **Launch options**, copied to your clipboard (FPS cap for high refresh monitors, CPU
-  affinity for dual-CCD Ryzen X3D chips).
+- **Anti-aliasing:** reads VRChat's log, and if anti-aliasing is off it says exactly where to
+  turn it on and which level your GPU can afford.
 
 These aren't automated because changing them needs either VRChat's internal settings
 storage or a third-party driver tool, and this project only uses official, documented paths.
