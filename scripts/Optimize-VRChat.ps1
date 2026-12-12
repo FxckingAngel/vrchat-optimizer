@@ -56,7 +56,7 @@ trap {
     exit 1
 }
 
-$ToolVersion = '3.4.0'
+$ToolVersion = '3.4.1'
 $VRChatAppId = '438100'
 $OnWindows = ($env:OS -eq 'Windows_NT')
 $PowerPlans = @{
@@ -553,6 +553,17 @@ function Get-VRChatPrefPlan($Plan, $Headset) {
     $onOff = { param($v) if ($v -eq 1) { 'On' } elseif ($null -eq $v) { 'default' } else { 'Off' } }
     $items += [pscustomobject]@{ Name = 'VRC_IMPOSTOR_WHEN_AVAILABLE'; Label = 'Use Impostor as Fallback'; Target = 1; Rule = 'set'; Show = $onOff }
     $items += [pscustomobject]@{ Name = 'VRC_LIMIT_PARTICLE_SYSTEMS'; Label = 'Particle Limiter'; Target = 1; Rule = 'set'; Show = $onOff }
+    if ($Plan.LowerAllowed) {
+        $mir = @{ Full = 0; Half = 1; Quarter = 2 }; $sha = @{ Low = 0; Medium = 1; High = 2 }
+        $mirName = { param($v) switch ([int]$v) { 0 { 'Full' } 1 { 'Half' } 2 { 'Quarter' } default { "$v" } } }
+        $shaName = { param($v) switch ([int]$v) { 0 { 'Low' } 1 { 'Medium' } 2 { 'High' } default { "$v" } } }
+        if ($mir.ContainsKey([string]$Plan.Mirror)) { $items += [pscustomobject]@{ Name = 'VRC_MIRROR_RESOLUTION'; Label = 'Mirror Resolution'; Target = $mir[[string]$Plan.Mirror]; Rule = 'raise'; Show = $mirName } }
+        if ($sha.ContainsKey([string]$Plan.Shadows)) { $items += [pscustomobject]@{ Name = 'SHADOW_QUALITY'; Label = 'Shadows'; Target = $sha[[string]$Plan.Shadows]; Rule = 'lower'; Show = $shaName } }
+    }
+    if ($Plan.LowerAllowed -or $Plan.MemorySaver) {
+        $rate = { param($v) switch ([int]$v) { 5 { 'nothing blocked' } 4 { 'Very Poor blocked' } 3 { 'Poor and below blocked' } default { "level $v" } } }
+        $items += [pscustomobject]@{ Name = 'VRC_AVATAR_PERFORMANCE_RATING_MINIMUM_TO_DISPLAY'; Label = 'Block Poorly Optimized Avatars'; Target = 3; Rule = 'lower'; Show = $rate }
+    }
     if ($Plan.MemorySaver) {
         $mb = { param($v) if ($null -eq $v) { 'default' } else { "$([math]::Round([double]$v / 1MB)) MB" } }
         foreach ($pair in @(@('VRC_AVATAR_MAXIMUM_UNCOMPRESSED_SIZE', 'Maximum Uncompressed Size', $Plan.MaxUncompressed), @('VRC_AVATAR_MAXIMUM_DOWNLOAD_SIZE', 'Maximum Download Size', $Plan.MaxDownload))) {
@@ -1650,15 +1661,16 @@ foreach ($c in $changes) {
 $manual = New-Object System.Collections.Generic.List[object]
 function Add-Manual([string]$Where, [string]$Setting, [string]$Value) { $manual.Add([pscustomobject]@{ Where = $Where; Setting = $Setting; Value = $Value }) }
 if (-not $prefPlan -or @($prefPlan | Where-Object { $_.Name -like '*ANTIALIASING' }).Count -eq 0) { Add-Manual 'VRChat > Graphics' 'Anti-Aliasing' "$($plan.MsaaDesktop) on desktop, $($plan.MsaaVR) in VR" }
-Add-Manual 'VRChat > Graphics' 'Mirror Resolution' $plan.Mirror
-Add-Manual 'VRChat > Graphics' 'Shadows' $plan.Shadows
+$auto = @($prefPlan | ForEach-Object { $_.Name })
+if ($auto -notcontains 'VRC_MIRROR_RESOLUTION') { Add-Manual 'VRChat > Graphics' 'Mirror Resolution' $plan.Mirror }
+if ($auto -notcontains 'SHADOW_QUALITY') { Add-Manual 'VRChat > Graphics' 'Shadows' $plan.Shadows }
 Add-Manual 'VRChat > Graphics' 'Pixel Light Count' $plan.PixelLights
 Add-Manual 'VRChat > Graphics' 'Level of Detail' 'High'
-Add-Manual 'VRChat > Avatars' 'Block Poorly Optimized Avatars' $plan.Block
+if ($auto -notcontains 'VRC_AVATAR_PERFORMANCE_RATING_MINIMUM_TO_DISPLAY') { Add-Manual 'VRChat > Avatars' 'Block Poorly Optimized Avatars' $plan.Block }
 Add-Manual 'VRChat > Avatars' 'Maximum Shown Avatars' "$($plan.MaxShown)"
 Add-Manual 'VRChat > Avatars' 'Hide Avatars Beyond' $plan.HideBeyond
-Add-Manual 'VRChat > Avatars' 'Maximum Uncompressed Size' $plan.MaxUncompressed
-Add-Manual 'VRChat > Avatars' 'Maximum Download Size' $plan.MaxDownload
+if ($auto -notcontains 'VRC_AVATAR_MAXIMUM_UNCOMPRESSED_SIZE') { Add-Manual 'VRChat > Avatars' 'Maximum Uncompressed Size' $plan.MaxUncompressed }
+if ($auto -notcontains 'VRC_AVATAR_MAXIMUM_DOWNLOAD_SIZE') { Add-Manual 'VRChat > Avatars' 'Maximum Download Size' $plan.MaxDownload }
 Add-Manual 'VRChat > Camera' 'Resolution' 'Config File (uses the new photo resolution)'
 if ($plan.IsNvidia) {
     $w = 'NVIDIA App > Program Settings > VRChat'

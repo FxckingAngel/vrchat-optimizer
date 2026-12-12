@@ -118,6 +118,14 @@ if ($env:OS -eq 'Windows_NT') {
     & $script @common -Yes -SkipWindows | Out-Null
     if ((Get-ItemProperty -Path $rk).'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722' -ne 8) { throw 'anti-aliasing was lowered' }
     & $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk -VRChatRegKey $rk | Out-Null
+    New-ItemProperty -Path $rk -Name 'SHADOW_QUALITY_h2860313905' -Value 2 -PropertyType DWord -Force | Out-Null
+    & $script @common -Yes -SkipWindows -Mode Performance | Out-Null
+    $p = Get-ItemProperty -Path $rk
+    if ($p.'SHADOW_QUALITY_h2860313905' -ne 1) { throw "Performance shadows not lowered to Medium: $($p.'SHADOW_QUALITY_h2860313905')" }
+    if ($p.'VRC_MIRROR_RESOLUTION_h4279880629' -ne 1) { throw 'Performance mirror not set to Half' }
+    if ($p.'VRC_AVATAR_PERFORMANCE_RATING_MINIMUM_TO_DISPLAY_h1859707483' -ne 3) { throw 'Performance avatar blocking not set' }
+    & $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk | Out-Null
+    if ((Get-ItemProperty -Path $rk).'SHADOW_QUALITY_h2860313905' -ne 2) { throw 'shadows not restored' }
     Remove-Item -Path 'HKCU:\Software\VRChatOptimizerTest' -Recurse -Force
 }
 

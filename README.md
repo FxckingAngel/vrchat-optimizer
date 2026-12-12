@@ -44,7 +44,8 @@ in the report, and what to do is up to you.
 avatar limits on its own. It finds performance elsewhere: memory, background apps, cache,
 launch options, frame pacing and streaming. If you *want* to trade detail for FPS, it's opt-in:
 
-- `Optimize-VRChat.cmd -Mode Performance`: lower resolution and graphics.
+- `Optimize-VRChat.cmd -Mode Performance`: lower resolution and graphics (also sets VRChat's mirror,
+  shadows and avatar blocking for you).
 - `Optimize-VRChat.cmd -Mode Memory`: stricter avatar limits to save RAM.
 - `Optimize-VRChat.cmd -Mode Quality`: aim higher on the settings it recommends. `-ReportOnly`: just show the report.
 

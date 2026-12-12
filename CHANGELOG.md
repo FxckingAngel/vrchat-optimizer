@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.4.1 (2026-12-12)
+
+- `-Mode Performance` also sets VRChat's Mirror Resolution and Shadows for your GPU, and
+  `-Mode Performance` / `-Mode Memory` block Poor and below avatars. Only ever lowers, backed up,
+  undone by Restore. The default mode still never lowers detail.
+
 ## 3.4.0 (2026-12-12)
 
 - Applies VRChat's own settings for you (only while VRChat is closed, backed up, undone by Restore):
