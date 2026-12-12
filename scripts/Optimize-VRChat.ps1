@@ -532,7 +532,7 @@ function Write-TextFileLines([string]$Path, $File) {
 
 function Get-UnityPrefName([string]$Name) {
     [uint64]$h = 5381
-    foreach ($b in [System.Text.Encoding]::UTF8.GetBytes($Name)) { $h = ((($h * 33) -bxor $b) -band [uint64]4294967295) }
+    foreach ($b in [System.Text.Encoding]::UTF8.GetBytes($Name)) { $h = ((($h * [uint64]33) -bxor [uint64]$b) -band [uint64]4294967295) }
     return "${Name}_h$h"
 }
 
@@ -1636,7 +1636,8 @@ if ($OnWindows -and -not $SkipVRChatSettings) {
     $prefPlan = @(Get-VRChatPrefPlan $plan $headset)
     foreach ($pp in $prefPlan) {
         $st = if ($pp.Change) { 'planned' } else { 'unchanged' }
-        Add-Change "vrc.$($pp.Name)" 'VRChat settings' $pp.Label (& $pp.Show $pp.Current) (& $pp.Show $pp.Target) $st
+        $after = if ($pp.Change) { & $pp.Show $pp.Target } else { & $pp.Show $pp.Current }
+        Add-Change "vrc.$($pp.Name)" 'VRChat settings' $pp.Label (& $pp.Show $pp.Current) $after $st
     }
 }
 

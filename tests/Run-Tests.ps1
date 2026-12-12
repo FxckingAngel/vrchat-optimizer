@@ -12,7 +12,7 @@ Copy-Item (Join-Path $PSScriptRoot 'output_log_sample.txt') (Join-Path $cfg 'out
 $beforeCfg = Get-Content (Join-Path $cfg 'config.json') -Raw | ConvertFrom-Json | ConvertTo-Json -Compress
 $beforeVr = Get-Content $vr -Raw | ConvertFrom-Json | ConvertTo-Json -Compress -Depth 10
 $script = Join-Path $PSScriptRoot '../scripts/Optimize-VRChat.ps1'
-$common = @{ ConfigDir = $cfg; SteamPath = $steam; BackupRoot = $bk; HardwareOverride = (Join-Path $PSScriptRoot 'hardware-rtx5060.json') }
+$common = @{ ConfigDir = $cfg; SteamPath = $steam; BackupRoot = $bk; HardwareOverride = (Join-Path $PSScriptRoot 'hardware-rtx5060.json'); VRChatRegKey = 'HKCU:\Software\VRChatOptimizerTest\VRChat' }
 
 & $script @common -Yes -SkipWindows
 $after = Get-Content (Join-Path $cfg 'config.json') -Raw | ConvertFrom-Json
@@ -104,7 +104,7 @@ if ($env:OS -eq 'Windows_NT') {
     New-Item -Path $rk -Force | Out-Null
     New-ItemProperty -Path $rk -Name 'VRC_IMPOSTOR_WHEN_AVAILABLE_h287131121' -Value 0 -PropertyType DWord | Out-Null
     New-ItemProperty -Path $rk -Name 'UNRELATED_SETTING_h1' -Value 7 -PropertyType DWord | Out-Null
-    & $script @common -Yes -SkipWindows -VRChatRegKey $rk | Out-Null
+    & $script @common -Yes -SkipWindows | Out-Null
     $p = Get-ItemProperty -Path $rk
     if ($p.'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722' -ne 2) { throw "anti-aliasing not set: $($p.'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722')" }
     if ($p.'VRC_IMPOSTOR_WHEN_AVAILABLE_h287131121' -ne 1) { throw 'impostor fallback not turned on' }
@@ -115,11 +115,12 @@ if ($env:OS -eq 'Windows_NT') {
     if ($p.'VRC_IMPOSTOR_WHEN_AVAILABLE_h287131121' -ne 0) { throw 'impostor setting not restored' }
     if ($p.PSObject.Properties['VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722'] -or $p.PSObject.Properties['VRC_LIMIT_PARTICLE_SYSTEMS_h1481531850']) { throw 'added VRChat settings not removed on restore' }
     New-ItemProperty -Path $rk -Name 'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722' -Value 8 -PropertyType DWord -Force | Out-Null
-    & $script @common -Yes -SkipWindows -VRChatRegKey $rk | Out-Null
+    & $script @common -Yes -SkipWindows | Out-Null
     if ((Get-ItemProperty -Path $rk).'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722' -ne 8) { throw 'anti-aliasing was lowered' }
     & $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk -VRChatRegKey $rk | Out-Null
     Remove-Item -Path 'HKCU:\Software\VRChatOptimizerTest' -Recurse -Force
 }
 
+if ($env:OS -eq 'Windows_NT') { Remove-Item -Path 'HKCU:\Software\VRChatOptimizerTest' -Recurse -Force -ErrorAction SilentlyContinue }
 Remove-Item -Recurse -Force $root
 Write-Host 'ALL TESTS PASSED' -ForegroundColor Green
