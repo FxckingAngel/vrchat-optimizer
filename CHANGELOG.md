@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.5.0 (2026-12-12)
+
+- Install and play: double-click `Install.cmd`. It optimizes VRChat with no questions, adds a
+  "Play VRChat (Optimized)" shortcut to the desktop and Start menu, and waits for you to close
+  VRChat or Steam if they are open (it never closes them). Uninstall puts back every setting from
+  every run and removes the app.
+- The Play shortcut applies new CPU auto-tune choices by itself when Steam is closed.
+- Sets Power management mode to Prefer maximum performance in VRChat's NVIDIA driver profile only
+  (backed up, undone by Restore; `-SkipNvidia`).
+- Fixed "Specified cast is not valid" when applying: VRChat stores some settings as 8-byte
+  numbers that PowerShell's registry commands cannot read. Settings are now read and written
+  directly, and a test covers it. The failed run had changed nothing.
+
 ## 3.4.1 (2026-12-12)
 
 - `-Mode Performance` also sets VRChat's Mirror Resolution and Shadows for your GPU, and

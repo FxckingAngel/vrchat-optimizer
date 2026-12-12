@@ -31,6 +31,9 @@ param(
     [Parameter(ParameterSetName = 'Optimize')]
     [switch]$SkipVRChatSettings,
 
+    [Parameter(ParameterSetName = 'Optimize')]
+    [switch]$SkipNvidia,
+
     [Parameter(ParameterSetName = 'Restore', Mandatory = $true)]
     [switch]$Restore,
 
@@ -56,7 +59,7 @@ trap {
     exit 1
 }
 
-$ToolVersion = '3.4.1'
+$ToolVersion = '3.5.0'
 $VRChatAppId = '438100'
 $OnWindows = ($env:OS -eq 'Windows_NT')
 $PowerPlans = @{
@@ -537,11 +540,14 @@ function Get-UnityPrefName([string]$Name) {
 }
 
 function Get-VRChatPref([string]$Name) {
-    if (-not $OnWindows -or -not (Test-Path -Path $VRChatRegKey)) { return $null }
-    $item = Get-Item -Path $VRChatRegKey
-    $vn = Get-UnityPrefName $Name
-    if ($item.GetValueNames() -notcontains $vn) { return $null }
-    return $item.GetValue($vn)
+    if (-not $OnWindows) { return $null }
+    $rk = Open-RegKey $VRChatRegKey $false
+    if (-not $rk) { return $null }
+    try {
+        $vn = Get-UnityPrefName $Name
+        if ($rk.GetValueNames() -notcontains $vn) { return $null }
+        return $rk.GetValue($vn)
+    } finally { $rk.Close() }
 }
 
 function Get-VRChatPrefPlan($Plan, $Headset) {
@@ -1150,6 +1156,220 @@ function Get-VrAdvice($Hw, $Headset, $Plan) {
     return , $lines
 }
 
+$NvSource = @'
+using System;
+using System.Runtime.InteropServices;
+public static class VrcoNvDrs
+{
+    [DllImport("nvapi64.dll", EntryPoint = "nvapi_QueryInterface", CallingConvention = CallingConvention.Cdecl)]
+    static extern IntPtr QueryInterface(uint id);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DNone();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DOutHandle(out IntPtr h);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DHandle(IntPtr h);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DFindApp(IntPtr s, IntPtr name, out IntPtr p, IntPtr app);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DGet(IntPtr s, IntPtr p, uint id, IntPtr setting);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DSet(IntPtr s, IntPtr p, IntPtr setting);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DDel(IntPtr s, IntPtr p, uint id);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DCreateProfile(IntPtr s, IntPtr profile, out IntPtr p);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DCreateApp(IntPtr s, IntPtr p, IntPtr app);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DFindProfile(IntPtr s, IntPtr name, out IntPtr p);
+
+    const int SettingSize = 12320;
+    const int AppSize = 12296;
+    const int ProfileSize = 4116;
+
+    static T Fn<T>(uint id) where T : class
+    {
+        IntPtr f = QueryInterface(id);
+        if (f == IntPtr.Zero) throw new InvalidOperationException("NVIDIA driver function not available");
+        return Marshal.GetDelegateForFunctionPointer(f, typeof(T)) as T;
+    }
+
+    static IntPtr Alloc(int size)
+    {
+        IntPtr p = Marshal.AllocHGlobal(size);
+        Marshal.Copy(new byte[size], 0, p, size);
+        return p;
+    }
+
+    static IntPtr WStr(string s)
+    {
+        IntPtr p = Alloc(4096);
+        char[] c = s.ToCharArray();
+        Marshal.Copy(c, 0, p, Math.Min(c.Length, 2047));
+        return p;
+    }
+
+    static IntPtr Open()
+    {
+        int r = Fn<DNone>(0x0150E828)();
+        if (r != 0) throw new InvalidOperationException("NVIDIA driver not ready (" + r + ")");
+        IntPtr s;
+        r = Fn<DOutHandle>(0x0694D52E)(out s);
+        if (r != 0) throw new InvalidOperationException("NVIDIA settings session failed (" + r + ")");
+        r = Fn<DHandle>(0x375DBD6B)(s);
+        if (r != 0) { Fn<DHandle>(0xDAD9CFF8)(s); throw new InvalidOperationException("NVIDIA settings load failed (" + r + ")"); }
+        return s;
+    }
+
+    static void Close(IntPtr s) { Fn<DHandle>(0xDAD9CFF8)(s); }
+
+    static int FindApp(IntPtr s, string exe, out IntPtr profile)
+    {
+        IntPtr name = WStr(exe);
+        IntPtr app = Alloc(AppSize);
+        try
+        {
+            Marshal.WriteInt32(app, 0, AppSize | (1 << 16));
+            return Fn<DFindApp>(0xEEE566B2)(s, name, out profile, app);
+        }
+        finally { Marshal.FreeHGlobal(name); Marshal.FreeHGlobal(app); }
+    }
+
+    public static string Read(string exe, uint id)
+    {
+        IntPtr s = Open();
+        try
+        {
+            IntPtr p;
+            int r = FindApp(s, exe, out p);
+            if (r == -166) return "noapp";
+            if (r != 0) throw new InvalidOperationException("NVIDIA profile lookup failed (" + r + ")");
+            IntPtr st = Alloc(SettingSize);
+            try
+            {
+                Marshal.WriteInt32(st, 0, SettingSize | (1 << 16));
+                r = Fn<DGet>(0x73BF8338)(s, p, id, st);
+                if (r == -160) return "unset";
+                if (r != 0) throw new InvalidOperationException("NVIDIA setting read failed (" + r + ")");
+                int loc = Marshal.ReadInt32(st, 4108);
+                int pre = Marshal.ReadInt32(st, 4112);
+                uint val = (uint)Marshal.ReadInt32(st, 8220);
+                return loc + "|" + pre + "|" + val;
+            }
+            finally { Marshal.FreeHGlobal(st); }
+        }
+        finally { Close(s); }
+    }
+
+    public static string Write(string exe, uint id, uint value, string newProfileName)
+    {
+        IntPtr s = Open();
+        try
+        {
+            IntPtr p;
+            string created = "";
+            int r = FindApp(s, exe, out p);
+            if (r == -166)
+            {
+                IntPtr pname = WStr(newProfileName);
+                r = Fn<DFindProfile>(0x7E4A9A0B)(s, pname, out p);
+                Marshal.FreeHGlobal(pname);
+                if (r == -163)
+                {
+                    IntPtr prof = Alloc(ProfileSize);
+                    char[] c = newProfileName.ToCharArray();
+                    Marshal.WriteInt32(prof, 0, ProfileSize | (1 << 16));
+                    Marshal.Copy(c, 0, IntPtr.Add(prof, 4), c.Length);
+                    r = Fn<DCreateProfile>(0xCC176068)(s, prof, out p);
+                    Marshal.FreeHGlobal(prof);
+                    if (r != 0) throw new InvalidOperationException("NVIDIA profile create failed (" + r + ")");
+                    created = newProfileName;
+                }
+                else if (r != 0) throw new InvalidOperationException("NVIDIA profile lookup failed (" + r + ")");
+                IntPtr app = Alloc(AppSize);
+                char[] e = exe.ToCharArray();
+                Marshal.WriteInt32(app, 0, AppSize | (1 << 16));
+                Marshal.Copy(e, 0, IntPtr.Add(app, 8), e.Length);
+                r = Fn<DCreateApp>(0x4347A9DE)(s, p, app);
+                Marshal.FreeHGlobal(app);
+                if (r != 0) throw new InvalidOperationException("NVIDIA app add failed (" + r + ")");
+            }
+            else if (r != 0) throw new InvalidOperationException("NVIDIA profile lookup failed (" + r + ")");
+            IntPtr st = Alloc(SettingSize);
+            try
+            {
+                Marshal.WriteInt32(st, 0, SettingSize | (1 << 16));
+                Marshal.WriteInt32(st, 4100, (int)id);
+                Marshal.WriteInt32(st, 4104, 0);
+                Marshal.WriteInt32(st, 8220, (int)value);
+                r = Fn<DSet>(0x577DD202)(s, p, st);
+                if (r != 0) throw new InvalidOperationException("NVIDIA setting write failed (" + r + ")");
+            }
+            finally { Marshal.FreeHGlobal(st); }
+            r = Fn<DHandle>(0xFCBC7E14)(s);
+            if (r != 0) throw new InvalidOperationException("NVIDIA settings save failed (" + r + ")");
+            return created;
+        }
+        finally { Close(s); }
+    }
+
+    public static void Reset(string exe, uint id, string deleteProfileName)
+    {
+        IntPtr s = Open();
+        try
+        {
+            int r;
+            if (deleteProfileName.Length > 0)
+            {
+                IntPtr p;
+                IntPtr pname = WStr(deleteProfileName);
+                r = Fn<DFindProfile>(0x7E4A9A0B)(s, pname, out p);
+                Marshal.FreeHGlobal(pname);
+                if (r == 0) { r = Fn<DHandle2>(0x17093206)(s, p); if (r != 0) throw new InvalidOperationException("NVIDIA profile delete failed (" + r + ")"); }
+            }
+            else
+            {
+                IntPtr p;
+                r = FindApp(s, exe, out p);
+                if (r == 0)
+                {
+                    r = Fn<DDel>(0xE4A26362)(s, p, id);
+                    if (r != 0 && r != -160) throw new InvalidOperationException("NVIDIA setting reset failed (" + r + ")");
+                }
+            }
+            r = Fn<DHandle>(0xFCBC7E14)(s);
+            if (r != 0) throw new InvalidOperationException("NVIDIA settings save failed (" + r + ")");
+        }
+        finally { Close(s); }
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DHandle2(IntPtr s, IntPtr p);
+}
+'@
+
+$NvPowerId = [uint32]0x1057EB71
+$NvProfileName = 'VRChat (VRChat Optimizer)'
+
+function Initialize-NvDrs {
+    if (-not $OnWindows -or -not [Environment]::Is64BitProcess) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $env:WINDIR 'System32\nvapi64.dll'))) { return $false }
+    if (-not ('VrcoNvDrs' -as [type])) { Add-Type -TypeDefinition $NvSource -Language CSharp }
+    return $true
+}
+
+function Get-NvPowerState {
+    $raw = [VrcoNvDrs]::Read('vrchat.exe', $NvPowerId)
+    if ($raw -eq 'noapp') { return [pscustomobject]@{ App = $false; Own = $false; Predefined = $false; Value = 0 } }
+    if ($raw -eq 'unset') { return [pscustomobject]@{ App = $true; Own = $false; Predefined = $false; Value = 0 } }
+    $p = $raw -split '\|'
+    return [pscustomobject]@{ App = $true; Own = ([int]$p[0] -eq 0); Predefined = ([int]$p[1] -ne 0); Value = [uint32]$p[2] }
+}
+
+function Set-NvPowerTracked($Manifest, $Before) {
+    $Manifest.Nvidia = [pscustomobject]@{ Exe = 'vrchat.exe'; Id = $NvPowerId; App = $Before.App; Own = $Before.Own; Predefined = $Before.Predefined; Value = $Before.Value; CreatedProfile = '' }
+    Save-Manifest $Manifest $script:backupDir
+    $created = [VrcoNvDrs]::Write('vrchat.exe', $NvPowerId, [uint32]1, $NvProfileName)
+    $Manifest.Nvidia.CreatedProfile = $created
+    Save-Manifest $Manifest $script:backupDir
+}
+
+function Restore-NvPower($Record) {
+    if ($Record.CreatedProfile) { [VrcoNvDrs]::Reset($Record.Exe, [uint32]$Record.Id, [string]$Record.CreatedProfile); return }
+    if ($Record.Own -and -not $Record.Predefined) { [void][VrcoNvDrs]::Write($Record.Exe, [uint32]$Record.Id, [uint32]$Record.Value, $NvProfileName) }
+    else { [VrcoNvDrs]::Reset($Record.Exe, [uint32]$Record.Id, '') }
+}
+
 function Get-BackupRoot {
     if ($BackupRoot) { return $BackupRoot }
     if ($env:LOCALAPPDATA) { return (Join-Path $env:LOCALAPPDATA 'VRChatOptimizer\backups') }
@@ -1164,7 +1384,7 @@ function Save-Manifest($Manifest, [string]$Dir) {
 function New-Manifest {
     return [pscustomobject]@{
         Created = (Get-Date).ToString('s'); Tool = "VRChat Optimizer $ToolVersion"
-        Config = $null; SteamVR = $null; Registry = @(); PowerPlan = $null; SteamLaunch = $null; SteamOverlay = $null
+        Config = $null; SteamVR = $null; Registry = @(); PowerPlan = $null; SteamLaunch = $null; SteamOverlay = $null; Nvidia = $null
     }
 }
 
@@ -1199,19 +1419,28 @@ function Set-SteamVRResolution($Manifest, [string]$Path, [int]$Percent) {
 }
 
 function Get-RegistryValue([string]$Key, [string]$Name) {
-    $props = Get-ItemProperty -Path $Key -ErrorAction SilentlyContinue
-    if ($props -and ($props.PSObject.Properties.Name -contains $Name)) { return $props.$Name }
-    return $null
+    $rk = Open-RegKey $Key $false
+    if (-not $rk) { return $null }
+    try { if ($rk.GetValueNames() -contains $Name) { return $rk.GetValue($Name) } else { return $null } } finally { $rk.Close() }
+}
+
+function Open-RegKey([string]$Key, [bool]$Write) {
+    $sub = $Key -replace '^HKCU:\\', ''
+    if ($Write) { return [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($sub) }
+    return [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($sub, $false)
 }
 
 function Set-RegistryValueTracked($Manifest, [string]$Key, [string]$Name, $Value, [string]$Kind) {
-    $existed = $false; $old = $null
-    $props = Get-ItemProperty -Path $Key -ErrorAction SilentlyContinue
-    if ($props -and ($props.PSObject.Properties.Name -contains $Name)) { $existed = $true; $old = $props.$Name }
-    $Manifest.Registry += [pscustomobject]@{ Key = $Key; Name = $Name; Kind = $Kind; Existed = $existed; Value = $old }
+    $existed = $false; $old = $null; $oldKind = $Kind
+    $rk = Open-RegKey $Key $false
+    if ($rk) {
+        if ($rk.GetValueNames() -contains $Name) { $existed = $true; $old = $rk.GetValue($Name, $null, 'DoNotExpandEnvironmentNames'); $oldKind = [string]$rk.GetValueKind($Name) }
+        $rk.Close()
+    }
+    $Manifest.Registry += [pscustomobject]@{ Key = $Key; Name = $Name; Kind = $oldKind; Existed = $existed; Value = $old }
     Save-Manifest $Manifest $script:backupDir
-    if (-not (Test-Path -Path $Key)) { New-Item -Path $Key -Force | Out-Null }
-    New-ItemProperty -Path $Key -Name $Name -Value $Value -PropertyType $Kind -Force | Out-Null
+    $rk = Open-RegKey $Key $true
+    try { $rk.SetValue($Name, $(if ($Kind -eq 'DWord') { [int]$Value } else { $Value }), [Microsoft.Win32.RegistryValueKind]$Kind) } finally { $rk.Close() }
 }
 
 function Get-MergedDxSettings([string]$Current, [hashtable]$Set = @{ SwapEffectUpgradeEnable = '1' }) {
@@ -1245,6 +1474,7 @@ function Invoke-Launch {
     }
 
     $lc = Get-SteamLocalConfigPath $steamRoot
+    $needApply = $false; $tuneNote = ''
     $cur = $null
     if ($lc) {
         $lines = (Read-TextFileLines $lc).Lines.ToArray()
@@ -1254,8 +1484,7 @@ function Invoke-Launch {
     if ($cur -and $cur -match '--process-priority' -and $cur -match '--main-thread-priority') {
         Write-Ok "Launch options: $cur"
     } else {
-        Write-Skip 'Optimized launch options are not set yet. Close Steam and run Optimize-VRChat.cmd once.'
-        $notes++
+        $needApply = $true
     }
 
     $dd = Get-VRChatDataDir
@@ -1270,9 +1499,29 @@ function Invoke-Launch {
         if ($tune) {
             $active = Get-CpuProfileKey ([string]$cur)
             $want = Get-CpuProfileKey $tune.Chosen.Flags
-            if ($cur -and $active -ne $want) { Write-Skip "Auto-tune wants to try '$($tune.Chosen.Name)' next ($($tune.Reason)). Close Steam and run Optimize-VRChat.cmd to switch." ; $notes++ }
+            if ($cur -and $active -ne $want) { $needApply = $true; $tuneNote = "Auto-tune wants to try '$($tune.Chosen.Name)' next ($($tune.Reason))." }
             elseif ($cur) { Write-Ok "CPU profile: $($tune.Chosen.Name) ($($tune.Reason))" }
         }
+    }
+    if ($needApply -and -not $NoStart) {
+        if (Test-SteamRunning) {
+            if ($tuneNote) { Write-Skip "$tuneNote It switches next time you press Play while Steam is closed." }
+            else { Write-Skip 'Optimized launch options are not set yet. They are set next time you press Play while Steam is closed.' }
+            $notes++
+        } else {
+            $exe = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell' }
+            $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Yes', '-NoOpen')
+            foreach ($n in 'ConfigDir', 'SteamPath', 'BackupRoot', 'HardwareOverride', 'VRChatRegKey') {
+                $v = Get-Variable -Name $n -ValueOnly
+                if ($v -and -not ($n -eq 'VRChatRegKey' -and $v -eq 'HKCU:\Software\VRChat\VRChat')) { $childArgs += "-$n"; $childArgs += [string]$v }
+            }
+            $null = & $exe @childArgs 2>&1
+            if ($LASTEXITCODE -eq 0) { Write-Ok 'Steam was closed, so the latest VRChat optimizations were applied first.' }
+            else { Write-Skip 'Could not refresh the optimizations. Run Install.cmd again.'; $notes++ }
+        }
+    } elseif ($needApply) {
+        Write-Skip 'Optimized launch options are not set yet.'
+        $notes++
     }
     $ra = Get-RefreshAdvice $dd
     foreach ($kv in @(@('Busy instances', $ra.Busy), @('Small instances', $ra.Small))) {
@@ -1354,9 +1603,12 @@ function Invoke-Restore {
     }
 
     foreach ($r in @($m.Registry)) {
-        if ($r.Existed) { New-ItemProperty -Path $r.Key -Name $r.Name -Value $r.Value -PropertyType $r.Kind -Force | Out-Null }
-        else { Remove-ItemProperty -Path $r.Key -Name $r.Name -ErrorAction SilentlyContinue }
-        $label = if ($r.Key -eq $VRChatRegKey) { 'VRChat setting' } else { 'Windows setting' }
+        $rk = Open-RegKey $r.Key $true
+        try {
+            if ($r.Existed) { $v = $r.Value; if ($r.Kind -eq 'DWord') { $v = [int]$v } elseif ($r.Kind -eq 'QWord') { $v = [int64]$v }; $rk.SetValue($r.Name, $v, [Microsoft.Win32.RegistryValueKind]$r.Kind) }
+            elseif ($rk.GetValueNames() -contains $r.Name) { $rk.DeleteValue($r.Name) }
+        } finally { $rk.Close() }
+        $label = if ($r.Key -match '\\VRChat') { 'VRChat setting' } else { 'Windows setting' }
         Write-Ok "$label restored: $($r.Name -replace '_h\d+$', '')"
     }
 
@@ -1377,6 +1629,16 @@ function Invoke-Restore {
         } else {
             Restore-SteamOverlay $m.SteamOverlay
             Write-Ok 'Steam overlay for VRChat restored.'
+        }
+    }
+
+    if ((Test-JsonProp $m 'Nvidia') -and $m.Nvidia) {
+        if (Initialize-NvDrs) {
+            Restore-NvPower $m.Nvidia
+            Write-Ok 'NVIDIA profile for VRChat restored.'
+        } else {
+            Write-Skip 'The NVIDIA driver was not found, so its VRChat profile could not be restored.'
+            $partial = $true
         }
     }
 
@@ -1621,6 +1883,18 @@ if ($doWindows) {
 
 }
 
+$nvBefore = $null
+if ($plan.IsNvidia -and $OnWindows -and -not $SkipNvidia -and -not $HardwareOverride) {
+    try { if (Initialize-NvDrs) { $nvBefore = Get-NvPowerState } } catch { Write-Verbose "NVIDIA profile not readable: $($_.Exception.Message)"; $nvBefore = $null }
+    if ($nvBefore) {
+        $pmNames = @{ 0 = 'Normal'; 1 = 'Prefer maximum performance'; 2 = 'Driver controlled'; 3 = 'Prefer consistent performance'; 4 = 'Prefer minimum power'; 5 = 'Optimal power' }
+        $pmText = if ($pmNames.ContainsKey([int]$nvBefore.Value)) { $pmNames[[int]$nvBefore.Value] } else { "$($nvBefore.Value)" }
+        if (-not $nvBefore.Own) { $pmText = "$pmText (default)" }
+        $st = if ($nvBefore.App -and $nvBefore.Value -eq 1) { 'unchanged' } else { 'planned' }
+        Add-Change 'nv.power' 'NVIDIA (VRChat profile)' 'Power management mode' $pmText 'Prefer maximum performance' $st 'steady GPU clocks in VRChat only'
+    }
+}
+
 $localCfg = Get-SteamLocalConfigPath $steamRoot
 $launchTarget = $null
 if ($localCfg -and $plan.Launch) {
@@ -1676,7 +1950,7 @@ if ($plan.IsNvidia) {
     $w = 'NVIDIA App > Program Settings > VRChat'
     Add-Manual $w 'Anisotropic filtering' '16x'
     Add-Manual $w 'Texture filtering - Quality' 'High quality'
-    Add-Manual $w 'Power management mode' 'Prefer maximum performance'
+    if (-not $nvBefore) { Add-Manual $w 'Power management mode' 'Prefer maximum performance' }
     Add-Manual $w 'Shader Cache Size' '10 GB or Unlimited'
     Add-Manual $w 'Antialiasing - Mode / FXAA' 'Application-controlled / Off'
     if ($plan.Dsr -and $plan.IsRtx) {
@@ -1803,6 +2077,18 @@ if ($doWindows) {
     if ((Test-Planned 'win.gpu') -and $PSCmdlet.ShouldProcess($vrchatExe, 'Use high-performance GPU')) {
         Set-RegistryValueTracked $manifest $dxKey $vrchatExe $script:vrchatDxTarget 'String'
         Set-ChangeStatus 'win.gpu' 'applied'; Write-Ok 'VRChat.exe: high-performance GPU and optimizations for windowed games.'
+    }
+}
+
+if ((Test-Planned 'nv.power') -and $PSCmdlet.ShouldProcess('NVIDIA profile for VRChat', 'Power management mode: Prefer maximum performance')) {
+    try {
+        Set-NvPowerTracked $manifest $nvBefore
+        Set-ChangeStatus 'nv.power' 'applied'
+        Write-Ok 'NVIDIA profile for VRChat: Power management mode -> Prefer maximum performance'
+    } catch {
+        $manifest.Nvidia = $null; Save-Manifest $manifest $backupDir
+        Set-ChangeStatus 'nv.power' 'skipped' $_.Exception.Message
+        Write-Skip "NVIDIA profile not changed: $($_.Exception.Message)"
     }
 }
 

@@ -13,20 +13,26 @@ exactly what to set in the few places it can't change for you.
 The game itself stays exactly the same: no mods, nothing that touches `VRChat.exe` or
 Easy Anti-Cheat, so using this can't get your account banned. See [SAFETY.md](SAFETY.md).
 
-## Use it
+## Use it (install and play)
 
-1. [Download the ZIP](../../archive/refs/heads/main.zip) and extract it.
-2. Close VRChat and SteamVR.
-3. Double-click **`Optimize-VRChat.cmd`**. It shows what it found and what it will change,
-   and asks before doing anything.
-4. Do the short list of in-game and driver settings it prints for your PC (also saved to
-   `recommendations.txt` in the backup folder).
+1. [Download the latest release](../../releases/latest) and extract the ZIP.
+2. Double-click **`Install.cmd`**.
 
-**Undo everything:** double-click **`Restore-VRChat.cmd`**.
+That's it. It optimizes VRChat for your PC, with no questions and nothing else to set, and puts
+a **Play VRChat (Optimized)** shortcut on your desktop and in the Start menu. If VRChat or Steam
+is open, it asks you to close it (it never closes apps for you) and carries on the moment you do.
 
-**Every time you play:** start VRChat with **`Launch-VRChat.cmd`**. It does a quick check
-(optimized launch options in place, anti-aliasing on, enough free RAM), then starts VRChat
-through Steam. It never touches the VRChat process, so EAC sees a normal launch.
+**Play:** use the **Play VRChat (Optimized)** shortcut. It checks everything is still in place,
+applies any new tuning while Steam is closed, then starts VRChat through Steam. It never touches
+the VRChat process, so EAC sees a normal launch.
+
+**Undo everything:** Start menu > VRChat Optimizer > **Uninstall VRChat Optimizer**. It puts back
+every setting from every run, then removes the shortcuts and the app.
+
+**After a new GPU, driver or headset:** Start menu > VRChat Optimizer > **Re-optimize VRChat**.
+
+Advanced: `Optimize-VRChat.cmd` shows the full report and asks before changing anything;
+`Restore-VRChat.cmd` undoes the last run.
 
 **CPU auto-tune.** In busy instances VRChat is limited by its main CPU thread, and no outside
 tool can make it use more cores. What *can* be tuned are VRChat's official CPU launch options:
@@ -58,6 +64,7 @@ launch options, frame pacing and streaming. If you *want* to trade detail for FP
 | Steam (VRChat only) | VRChat's launch options: `--fps=<your refresh>` above 90 Hz, `--process-priority=1`, `--main-thread-priority=1`. Your own flags are kept. Only while Steam is closed | Official VRChat flags: VRChat gets CPU time first and isn't capped at 90 FPS |
 | VRChat's own settings | Anti-aliasing on (x2 in VR when SteamVR already supersamples, never lowered), Use Impostor as Fallback on, Particle Limiter on. Only while VRChat is closed | Smoother edges; blocked avatars look like themselves; protection from particle-spam avatars |
 | Steam overlay (VRChat only) | Off (`-KeepSteamOverlay` keeps it) | One less hook in the game |
+| NVIDIA driver (VRChat profile only) | Power management mode: Prefer maximum performance, set through NVIDIA's own driver settings API (`-SkipNvidia` skips it) | Steady GPU clocks in VRChat, fewer frame-time spikes when load jumps |
 | Windows graphics setting for VRChat.exe | High-performance GPU, optimizations for windowed games | Avoids the wrong GPU on laptops, smoother desktop frame pacing |
 
 ## Memory check

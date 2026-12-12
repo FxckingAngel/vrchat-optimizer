@@ -25,6 +25,8 @@ Pull requests that add any of the above will be closed.
 - writes only documented keys to VRChat's `config.json`,
 - sets `resolutionScale` for VRChat in SteamVR's own settings file (`steamvr.vrsettings`),
   only when SteamVR is closed,
+- sets Power management mode in VRChat's NVIDIA driver profile (only that profile, through the
+  driver's own settings API, the same one NVIDIA's apps use),
 - sets VRChat's launch options in Steam (official VRChat flags only, VRChat's entry only, only
   while Steam is closed),
 - sets three of VRChat's own menu settings in its per-user settings store (anti-aliasing, only ever

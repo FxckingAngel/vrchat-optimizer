@@ -100,34 +100,64 @@ if ([System.IO.File]::ReadAllText($lc) -match 'affinity') { throw '-NoAutoTune s
 
 if ($env:OS -eq 'Windows_NT') {
     $rk = 'HKCU:\Software\VRChatOptimizerTest\VRChat'
+    function Get-TestPrefs { $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\VRChatOptimizerTest\VRChat'); $o = @{}; foreach ($n in $k.GetValueNames()) { $o[$n] = $k.GetValue($n) }; $k.Close(); [pscustomobject]$o }
+    function Set-TestPref([string]$Name, [int]$Value) { $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\VRChatOptimizerTest\VRChat'); $k.SetValue($Name, $Value, [Microsoft.Win32.RegistryValueKind]::DWord); $k.Close() }
     Remove-Item -Path 'HKCU:\Software\VRChatOptimizerTest' -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -Path $rk -Force | Out-Null
-    New-ItemProperty -Path $rk -Name 'VRC_IMPOSTOR_WHEN_AVAILABLE_h287131121' -Value 0 -PropertyType DWord | Out-Null
-    New-ItemProperty -Path $rk -Name 'UNRELATED_SETTING_h1' -Value 7 -PropertyType DWord | Out-Null
+    Set-TestPref 'VRC_IMPOSTOR_WHEN_AVAILABLE_h287131121' 0
+    Set-TestPref 'UNRELATED_SETTING_h1' 7
+    $regFile = Join-Path $root 'odd.reg'
+    [System.IO.File]::WriteAllText($regFile, "Windows Registry Editor Version 5.00`r`n`r`n[HKEY_CURRENT_USER\Software\VRChatOptimizerTest\VRChat]`r`n""DOUBLE_AS_DWORD_h2""=hex(4):00,00,00,00,00,00,59,40`r`n", [System.Text.Encoding]::Unicode)
+    $null = Start-Process -FilePath reg.exe -ArgumentList @('import', "`"$regFile`"") -Wait -NoNewWindow -PassThru -RedirectStandardError (Join-Path $env:TEMP 'vrcopt-reg.err') -RedirectStandardOutput (Join-Path $env:TEMP 'vrcopt-reg.out')
     & $script @common -Yes -SkipWindows | Out-Null
-    $p = Get-ItemProperty -Path $rk
+    $p = Get-TestPrefs
     if ($p.'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722' -ne 2) { throw "anti-aliasing not set: $($p.'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722')" }
     if ($p.'VRC_IMPOSTOR_WHEN_AVAILABLE_h287131121' -ne 1) { throw 'impostor fallback not turned on' }
     if ($p.'VRC_LIMIT_PARTICLE_SYSTEMS_h1481531850' -ne 1) { throw 'particle limiter not turned on' }
     if ($p.'UNRELATED_SETTING_h1' -ne 7) { throw 'unrelated VRChat setting changed' }
+    if (-not $p.PSObject.Properties['DOUBLE_AS_DWORD_h2']) { throw 'odd 8-byte value missing' }
     & $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk -VRChatRegKey $rk | Out-Null
-    $p = Get-ItemProperty -Path $rk
+    $p = Get-TestPrefs
     if ($p.'VRC_IMPOSTOR_WHEN_AVAILABLE_h287131121' -ne 0) { throw 'impostor setting not restored' }
     if ($p.PSObject.Properties['VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722'] -or $p.PSObject.Properties['VRC_LIMIT_PARTICLE_SYSTEMS_h1481531850']) { throw 'added VRChat settings not removed on restore' }
-    New-ItemProperty -Path $rk -Name 'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722' -Value 8 -PropertyType DWord -Force | Out-Null
+    Set-TestPref 'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722' 8
     & $script @common -Yes -SkipWindows | Out-Null
-    if ((Get-ItemProperty -Path $rk).'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722' -ne 8) { throw 'anti-aliasing was lowered' }
+    if ((Get-TestPrefs).'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722' -ne 8) { throw 'anti-aliasing was lowered' }
     & $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk -VRChatRegKey $rk | Out-Null
-    New-ItemProperty -Path $rk -Name 'SHADOW_QUALITY_h2860313905' -Value 2 -PropertyType DWord -Force | Out-Null
+    Set-TestPref 'SHADOW_QUALITY_h2860313905' 2
     & $script @common -Yes -SkipWindows -Mode Performance | Out-Null
-    $p = Get-ItemProperty -Path $rk
+    $p = Get-TestPrefs
     if ($p.'SHADOW_QUALITY_h2860313905' -ge 2) { throw "Performance shadows not lowered: $($p.'SHADOW_QUALITY_h2860313905')" }
     if ($p.'VRC_MIRROR_RESOLUTION_h4279880629' -lt 1) { throw 'Performance mirror not lowered' }
     if ($p.'VRC_AVATAR_PERFORMANCE_RATING_MINIMUM_TO_DISPLAY_h1859707483' -ne 3) { throw 'Performance avatar blocking not set' }
     & $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk | Out-Null
-    if ((Get-ItemProperty -Path $rk).'SHADOW_QUALITY_h2860313905' -ne 2) { throw 'shadows not restored' }
+    if ((Get-TestPrefs).'SHADOW_QUALITY_h2860313905' -ne 2) { throw 'shadows not restored' }
     Remove-Item -Path 'HKCU:\Software\VRChatOptimizerTest' -Recurse -Force
 }
+
+$inst = Join-Path $root 'install'
+$desk = Join-Path $root 'desk'
+$menu = Join-Path $root 'menu'
+New-Item -ItemType Directory -Path $desk, $menu | Out-Null
+$beforeLcBytes = [System.IO.File]::ReadAllBytes($lc)
+$beforeCfg = if (Test-Path (Join-Path $cfg 'config.json')) { [System.IO.File]::ReadAllText((Join-Path $cfg 'config.json')) } else { '' }
+$installer = Join-Path $PSScriptRoot '..\scripts\Install-VRChatOptimizer.ps1'
+$out = & $installer @common -Yes -SkipWindows -InstallDir $inst -DesktopDir $desk -StartMenuDir $menu 6>&1 | Out-String
+if ($out -notmatch 'Done! Play VRChat') { throw "install did not finish: $out" }
+if (-not (Test-Path (Join-Path $inst 'scripts\Optimize-VRChat.ps1'))) { throw 'install did not copy the tool' }
+if (-not (Test-Path (Join-Path $inst 'Uninstall.cmd'))) { throw 'install did not copy Uninstall.cmd' }
+if ($env:OS -eq 'Windows_NT' -and -not (Test-Path (Join-Path $desk 'Play VRChat (Optimized).lnk'))) { throw 'no desktop shortcut' }
+if ([System.IO.File]::ReadAllText($lc) -notmatch '--process-priority=1') { throw 'install did not set launch options' }
+$out = & $installer @common -Yes -SkipWindows -InstallDir $inst -DesktopDir $desk -StartMenuDir $menu 6>&1 | Out-String
+if ($out -notmatch 'Done! Play VRChat') { throw "second install failed: $out" }
+$out = & $installer @common -Uninstall -Yes -InstallDir $inst -DesktopDir $desk -StartMenuDir $menu 6>&1 | Out-String
+if ($out -notmatch 'VRChat Optimizer removed') { throw "uninstall did not finish: $out" }
+if (Test-Path $inst) { throw 'uninstall left the app folder' }
+if (Test-Path (Join-Path $desk 'Play VRChat (Optimized).lnk')) { throw 'uninstall left the shortcut' }
+if ([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($lc)) -ne [Convert]::ToBase64String($beforeLcBytes)) { throw 'localconfig.vdf not identical after uninstall' }
+$afterCfg = if (Test-Path (Join-Path $cfg 'config.json')) { [System.IO.File]::ReadAllText((Join-Path $cfg 'config.json')) } else { '' }
+if ($beforeCfg -eq '') { if ($afterCfg -ne '') { throw "config.json left after uninstall: $afterCfg" } }
+elseif (($afterCfg | ConvertFrom-Json | ConvertTo-Json -Compress) -ne ($beforeCfg | ConvertFrom-Json | ConvertTo-Json -Compress)) { throw "config.json not restored after uninstall: $afterCfg" }
 
 if ($env:OS -eq 'Windows_NT') { Remove-Item -Path 'HKCU:\Software\VRChatOptimizerTest' -Recurse -Force -ErrorAction SilentlyContinue }
 Remove-Item -Recurse -Force $root
