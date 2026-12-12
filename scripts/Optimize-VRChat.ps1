@@ -25,6 +25,12 @@ param(
     [Parameter(ParameterSetName = 'Optimize')]
     [switch]$NoAutoTune,
 
+    [Parameter(ParameterSetName = 'Optimize')]
+    [switch]$KeepSteamOverlay,
+
+    [Parameter(ParameterSetName = 'Optimize')]
+    [switch]$SkipVRChatSettings,
+
     [Parameter(ParameterSetName = 'Restore', Mandatory = $true)]
     [switch]$Restore,
 
@@ -37,7 +43,8 @@ param(
     [string]$ConfigDir,
     [string]$SteamPath,
     [string]$BackupRoot,
-    [string]$HardwareOverride
+    [string]$HardwareOverride,
+    [string]$VRChatRegKey = 'HKCU:\Software\VRChat\VRChat'
 )
 
 Set-StrictMode -Version 2.0
@@ -49,7 +56,7 @@ trap {
     exit 1
 }
 
-$ToolVersion = '3.3.0'
+$ToolVersion = '3.4.0'
 $VRChatAppId = '438100'
 $OnWindows = ($env:OS -eq 'Windows_NT')
 $PowerPlans = @{
@@ -523,6 +530,138 @@ function Write-TextFileLines([string]$Path, $File) {
     [System.IO.File]::WriteAllText($Path, $text, (New-Object System.Text.UTF8Encoding([bool]$File.Bom)))
 }
 
+function Get-UnityPrefName([string]$Name) {
+    [uint64]$h = 5381
+    foreach ($b in [System.Text.Encoding]::UTF8.GetBytes($Name)) { $h = ((($h * 33) -bxor $b) -band [uint64]4294967295) }
+    return "${Name}_h$h"
+}
+
+function Get-VRChatPref([string]$Name) {
+    if (-not $OnWindows -or -not (Test-Path -Path $VRChatRegKey)) { return $null }
+    $item = Get-Item -Path $VRChatRegKey
+    $vn = Get-UnityPrefName $Name
+    if ($item.GetValueNames() -notcontains $vn) { return $null }
+    return $item.GetValue($vn)
+}
+
+function Get-VRChatPrefPlan($Plan, $Headset) {
+    $items = @()
+    $aaText = if ($Headset.Model) { [string]$Plan.MsaaVR } else { [string]$Plan.MsaaDesktop }
+    if ($aaText -match 'x(\d)') {
+        $items += [pscustomobject]@{ Name = 'VRC_ADVANCED_GRAPHICS_ANTIALIASING'; Label = 'Anti-aliasing (MSAA)'; Target = [int]$Matches[1]; Rule = 'raise'; Show = { param($v) if ($null -eq $v -or $v -le 1) { 'Off' } else { "x$v" } } }
+    }
+    $onOff = { param($v) if ($v -eq 1) { 'On' } elseif ($null -eq $v) { 'default' } else { 'Off' } }
+    $items += [pscustomobject]@{ Name = 'VRC_IMPOSTOR_WHEN_AVAILABLE'; Label = 'Use Impostor as Fallback'; Target = 1; Rule = 'set'; Show = $onOff }
+    $items += [pscustomobject]@{ Name = 'VRC_LIMIT_PARTICLE_SYSTEMS'; Label = 'Particle Limiter'; Target = 1; Rule = 'set'; Show = $onOff }
+    if ($Plan.MemorySaver) {
+        $mb = { param($v) if ($null -eq $v) { 'default' } else { "$([math]::Round([double]$v / 1MB)) MB" } }
+        foreach ($pair in @(@('VRC_AVATAR_MAXIMUM_UNCOMPRESSED_SIZE', 'Maximum Uncompressed Size', $Plan.MaxUncompressed), @('VRC_AVATAR_MAXIMUM_DOWNLOAD_SIZE', 'Maximum Download Size', $Plan.MaxDownload))) {
+            if ([string]$pair[2] -match '(\d+)\s*MB') { $items += [pscustomobject]@{ Name = $pair[0]; Label = $pair[1]; Target = [int]$Matches[1] * 1MB; Rule = 'lower'; Show = $mb } }
+        }
+    }
+    foreach ($i in $items) {
+        $cur = Get-VRChatPref $i.Name
+        $want = switch ($i.Rule) {
+            'raise' { ($null -eq $cur) -or ([int64]$cur -lt $i.Target) }
+            'lower' { ($null -eq $cur) -or ([int64]$cur -gt $i.Target) }
+            default { ($null -eq $cur) -or ([int64]$cur -ne $i.Target) }
+        }
+        $i | Add-Member -NotePropertyName Current -NotePropertyValue $cur
+        $i | Add-Member -NotePropertyName Change -NotePropertyValue ([bool]$want)
+    }
+    return $items
+}
+
+function Find-VdfBlock([string[]]$Lines, [string]$Path) {
+    $stack = New-Object System.Collections.Generic.List[string]
+    $pending = $null
+    $want = $Path.ToLowerInvariant()
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $t = $Lines[$i].Trim()
+        if ($t -eq '{') {
+            $stack.Add([string]$pending); $pending = $null
+            if ((($stack -join '/').ToLowerInvariant()) -eq $want) {
+                $level = 0
+                for ($j = $i + 1; $j -lt $Lines.Count; $j++) {
+                    $u = $Lines[$j].Trim()
+                    if ($u -eq '{') { $level++ }
+                    elseif ($u -eq '}') { if ($level -eq 0) { return @{ Open = $i; Close = $j; Depth = $stack.Count } }; $level-- }
+                }
+                return $null
+            }
+        } elseif ($t -eq '}') {
+            if ($stack.Count -gt 0) { $stack.RemoveAt($stack.Count - 1) }
+        } elseif ($t -match '^"([^"]*)"\s*$') {
+            $pending = $Matches[1]
+        }
+    }
+    return $null
+}
+
+function Find-VdfKey([string[]]$Lines, $Block, [string]$Key) {
+    $level = 0
+    for ($j = $Block.Open + 1; $j -lt $Block.Close; $j++) {
+        $u = $Lines[$j].Trim()
+        if ($u -eq '{') { $level++ } elseif ($u -eq '}') { $level-- }
+        elseif ($level -eq 0 -and $u -match ('^"' + [regex]::Escape($Key) + '"\s')) { return $j }
+    }
+    return -1
+}
+
+$OverlayPath = 'UserLocalConfigStore/apps/' + $VRChatAppId
+
+function Get-SteamOverlayState([string]$Path) {
+    $lines = (Read-TextFileLines $Path).Lines.ToArray()
+    $b = Find-VdfBlock $lines $OverlayPath
+    if (-not $b) { return $null }
+    $k = Find-VdfKey $lines $b 'OverlayAppEnable'
+    if ($k -lt 0) { return $null }
+    return (Get-VdfValue $lines[$k])
+}
+
+function Set-SteamOverlayTracked($Manifest, [string]$Path) {
+    $file = Read-TextFileLines $Path
+    $lines = $file.Lines
+    $arr = $lines.ToArray()
+    $rec = [pscustomobject]@{ Path = $Path; Existed = $false; RawLine = $null; CreatedBlock = $false }
+    $b = Find-VdfBlock $arr $OverlayPath
+    if ($b) {
+        $k = Find-VdfKey $arr $b 'OverlayAppEnable'
+        $newLine = ("`t" * $b.Depth) + '"OverlayAppEnable"' + "`t`t" + '"0"'
+        if ($k -ge 0) { $rec.Existed = $true; $rec.RawLine = $lines[$k]; $lines[$k] = $newLine } else { $lines.Insert($b.Open + 1, $newLine) }
+    } else {
+        $apps = Find-VdfBlock $arr 'UserLocalConfigStore/apps'
+        if (-not $apps) { throw "Steam's per-game settings were not found in $Path." }
+        $d = $apps.Depth
+        $new = @((("`t" * $d) + '"' + $VRChatAppId + '"'), (("`t" * $d) + '{'), (("`t" * ($d + 1)) + '"OverlayAppEnable"' + "`t`t" + '"0"'), (("`t" * $d) + '}'))
+        for ($n = $new.Count - 1; $n -ge 0; $n--) { $lines.Insert($apps.Close, [string]$new[$n]) }
+        $rec.CreatedBlock = $true
+    }
+    $Manifest.SteamOverlay = $rec
+    Save-Manifest $Manifest $script:backupDir
+    $tmp = "$Path.tmp-vrcopt"
+    Write-TextFileLines $tmp $file
+    if (-not (Find-VdfBlock ((Read-TextFileLines $tmp).Lines.ToArray()) $OverlayPath)) { Remove-Item -LiteralPath $tmp; throw 'Steam file check failed; nothing was changed.' }
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+function Restore-SteamOverlay($Record) {
+    $file = Read-TextFileLines $Record.Path
+    $lines = $file.Lines
+    $arr = $lines.ToArray()
+    $b = Find-VdfBlock $arr $OverlayPath
+    if (-not $b) { return }
+    $k = Find-VdfKey $arr $b 'OverlayAppEnable'
+    if ($Record.Existed) {
+        if ($k -ge 0) { $lines[$k] = [string]$Record.RawLine } else { $lines.Insert($b.Open + 1, [string]$Record.RawLine) }
+    } elseif ($Record.CreatedBlock -and $k -ge 0 -and ($b.Close - $b.Open) -eq 2) {
+        $lines.RemoveRange($b.Open - 1, $b.Close - $b.Open + 2)
+    } elseif ($k -ge 0) {
+        $lines.RemoveAt($k)
+    }
+    Write-TextFileLines $Record.Path $file
+}
+
 function Set-SteamLaunchOptionsTracked($Manifest, [string]$Path, [string]$NewValue) {
     $file = Read-TextFileLines $Path
     $lines = $file.Lines
@@ -676,12 +815,14 @@ function Get-Plan($Hw, $Headset, [string]$CacheDir, [double]$GlobalSsPct, [doubl
 
     $currentPerApp = 100
     if ($Headset.PSObject.Properties['CurrentPerApp'] -and $Headset.CurrentPerApp) { $currentPerApp = [int]$Headset.CurrentPerApp }
-    if (-not $lowerAllowed -and $perApp -lt $currentPerApp) { $perApp = $currentPerApp; $target = [math]::Round($GlobalSsPct * $perApp / 100) }
+    if (-not $lowerAllowed) { $perApp = $currentPerApp; $target = [math]::Round($GlobalSsPct * $perApp / 100) }
     $vrHzRec = @(0, 72, 90, 90, 120)[[math]::Min($tier, $cpuTier + 1)]
     if ($tier -eq 3 -and $cpuTier -ge 3) { $vrHzRec = 120 }
 
     $launch = @()
-    if ($Hw.ScreenHz -gt 90) { $launch += "--fps=$($Hw.ScreenHz)" }
+    $fpsCap = [int]$Hw.ScreenHz
+    if ($Headset.Model) { $fpsCap = [math]::Max($fpsCap, [math]::Max([int]$hz, 120)) }
+    if ($fpsCap -gt 90) { $launch += "--fps=$fpsCap" }
     $affinityNote = $null
     $pMask = Get-IntelPCoreMask $Hw
     $launch += '--process-priority=1'
@@ -873,7 +1014,7 @@ function Get-HealthChecks($Hw, $Plan, $Headset, $Mem, $Vlog) {
         if ($Vlog.Samples -gt 0 -and $Vlog.CpuMs -gt 0) {
             $budget = [math]::Round(1000 / [math]::Max(60, $Plan.VrHz), 1)
             if ($Vlog.GpuMs -lt $Vlog.CpuMs * 0.6) {
-                & $add 'warn' 'Bottleneck' ("VRChat is CPU-limited: in busy instances (~{0} players) each frame takes {1} ms on the CPU but only {2} ms on the GPU. Average {3} FPS, lowest {4}." -f $Vlog.Players, $Vlog.CpuMs, $Vlog.GpuMs, $Vlog.FpsMean, $Vlog.FpsMin) "This is VRChat itself: other players' avatars (bones, physics, animators) run on one CPU thread. Lowering graphics won't help with that part. (The GPU time in VRChat's log leaves out some GPU work, so it does not prove the GPU has room: check GPU usage before adding anti-aliasing or resolution.) In instances that busy, about $([int](1000 / [math]::Max($Vlog.CpuMs, 1))) FPS is the ceiling for this CPU (a $($Plan.VrHz) Hz headset wants $budget ms per frame). What helps: the impostor setting, the launch options, free RAM, and a second RAM stick."
+                & $add 'warn' 'Bottleneck' ("VRChat is CPU-limited: in busy instances (~{0} players) each frame takes {1} ms on the CPU but only {2} ms on the GPU. Average {3} FPS, lowest {4}." -f $Vlog.Players, $Vlog.CpuMs, $Vlog.GpuMs, $Vlog.FpsMean, $Vlog.FpsMin) "This is VRChat itself: other players' avatars (bones, physics, animators) run on one CPU thread. Lowering graphics won't help with that part. (The GPU time in VRChat's log leaves out some GPU work, so it does not prove the GPU has room: check GPU usage before adding anti-aliasing or resolution.) In instances that busy, about $([int](1000 / [math]::Max($Vlog.CpuMs, 1))) FPS is the ceiling for this CPU (a $($Plan.VrHz) Hz headset wants $budget ms per frame). What helps: the impostor setting, the launch options and free RAM$(if ($Hw.RamSticks -eq 1) { ', and a second RAM stick' })$(if ($Plan.CpuTier -le 1) { '. A faster CPU is the real upgrade for crowds' })."
             } else {
                 & $add 'info' 'Bottleneck' ("GPU and CPU are both busy: CPU {0} ms, GPU {1} ms per frame, average {2} FPS." -f $Vlog.CpuMs, $Vlog.GpuMs, $Vlog.FpsMean) 'Here resolution and MSAA do cost frames; -Mode Performance trades some detail for FPS.'
             }
@@ -1012,7 +1153,7 @@ function Save-Manifest($Manifest, [string]$Dir) {
 function New-Manifest {
     return [pscustomobject]@{
         Created = (Get-Date).ToString('s'); Tool = "VRChat Optimizer $ToolVersion"
-        Config = $null; SteamVR = $null; Registry = @(); PowerPlan = $null; SteamLaunch = $null
+        Config = $null; SteamVR = $null; Registry = @(); PowerPlan = $null; SteamLaunch = $null; SteamOverlay = $null
     }
 }
 
@@ -1204,7 +1345,8 @@ function Invoke-Restore {
     foreach ($r in @($m.Registry)) {
         if ($r.Existed) { New-ItemProperty -Path $r.Key -Name $r.Name -Value $r.Value -PropertyType $r.Kind -Force | Out-Null }
         else { Remove-ItemProperty -Path $r.Key -Name $r.Name -ErrorAction SilentlyContinue }
-        Write-Ok "Windows setting restored: $($r.Name)"
+        $label = if ($r.Key -eq $VRChatRegKey) { 'VRChat setting' } else { 'Windows setting' }
+        Write-Ok "$label restored: $($r.Name -replace '_h\d+$', '')"
     }
 
     if ((Test-JsonProp $m 'SteamLaunch') -and $m.SteamLaunch) {
@@ -1214,6 +1356,16 @@ function Invoke-Restore {
         } else {
             Restore-SteamLaunchOptions $m.SteamLaunch
             Write-Ok 'VRChat launch options in Steam restored.'
+        }
+    }
+
+    if ((Test-JsonProp $m 'SteamOverlay') -and $m.SteamOverlay) {
+        if (Test-SteamRunning) {
+            Write-Skip 'Steam is running. Close Steam (Steam > Exit) and run -Restore again to restore the Steam overlay for VRChat.'
+            $partial = $true
+        } else {
+            Restore-SteamOverlay $m.SteamOverlay
+            Write-Ok 'Steam overlay for VRChat restored.'
         }
     }
 
@@ -1472,6 +1624,21 @@ if ($localCfg -and $plan.Launch) {
         Add-Change 'steam.launch' 'Steam (VRChat only)' 'VRChat launch options' $beforeText $launchTarget $st 'official VRChat flags'
     }
 }
+if ($localCfg -and -not $KeepSteamOverlay -and (Find-VdfBlock ((Read-TextFileLines $localCfg).Lines.ToArray()) 'UserLocalConfigStore/apps')) {
+    $ov = Get-SteamOverlayState $localCfg
+    $ovText = if ($ov -eq '0') { 'Off' } else { 'On' }
+    $st = if ($ov -eq '0') { 'unchanged' } else { 'planned' }
+    Add-Change 'steam.overlay' 'Steam (VRChat only)' 'Steam overlay in VRChat' $ovText 'Off' $st 'one less hook in the game; -KeepSteamOverlay keeps it'
+}
+
+$prefPlan = @()
+if ($OnWindows -and -not $SkipVRChatSettings) {
+    $prefPlan = @(Get-VRChatPrefPlan $plan $headset)
+    foreach ($pp in $prefPlan) {
+        $st = if ($pp.Change) { 'planned' } else { 'unchanged' }
+        Add-Change "vrc.$($pp.Name)" 'VRChat settings' $pp.Label (& $pp.Show $pp.Current) (& $pp.Show $pp.Target) $st
+    }
+}
 
 Write-Title 'Before -> after (all reversible with Restore-VRChat.cmd)'
 foreach ($c in $changes) {
@@ -1481,18 +1648,16 @@ foreach ($c in $changes) {
 
 $manual = New-Object System.Collections.Generic.List[object]
 function Add-Manual([string]$Where, [string]$Setting, [string]$Value) { $manual.Add([pscustomobject]@{ Where = $Where; Setting = $Setting; Value = $Value }) }
-Add-Manual 'VRChat > Graphics' 'Anti-Aliasing' "$($plan.MsaaDesktop) on desktop, $($plan.MsaaVR) in VR"
+if (-not $prefPlan -or @($prefPlan | Where-Object { $_.Name -like '*ANTIALIASING' }).Count -eq 0) { Add-Manual 'VRChat > Graphics' 'Anti-Aliasing' "$($plan.MsaaDesktop) on desktop, $($plan.MsaaVR) in VR" }
 Add-Manual 'VRChat > Graphics' 'Mirror Resolution' $plan.Mirror
 Add-Manual 'VRChat > Graphics' 'Shadows' $plan.Shadows
 Add-Manual 'VRChat > Graphics' 'Pixel Light Count' $plan.PixelLights
 Add-Manual 'VRChat > Graphics' 'Level of Detail' 'High'
-Add-Manual 'VRChat > Graphics' 'Particle Limiter' 'On'
 Add-Manual 'VRChat > Avatars' 'Block Poorly Optimized Avatars' $plan.Block
 Add-Manual 'VRChat > Avatars' 'Maximum Shown Avatars' "$($plan.MaxShown)"
 Add-Manual 'VRChat > Avatars' 'Hide Avatars Beyond' $plan.HideBeyond
 Add-Manual 'VRChat > Avatars' 'Maximum Uncompressed Size' $plan.MaxUncompressed
 Add-Manual 'VRChat > Avatars' 'Maximum Download Size' $plan.MaxDownload
-Add-Manual 'VRChat > Avatars' 'Use Impostor as Fallback' 'On (blocked avatars look like themselves, cheaply)'
 Add-Manual 'VRChat > Camera' 'Resolution' 'Config File (uses the new photo resolution)'
 if ($plan.IsNvidia) {
     $w = 'NVIDIA App > Program Settings > VRChat'
@@ -1519,7 +1684,6 @@ if ($plan.Launch) {
     $note = if ($plan.AffinityNote) { " (--affinity $($plan.AffinityNote))" } else { '' }
     Add-Manual 'Steam > VRChat > Properties' 'Launch Options' "$($plan.Launch)$note"
 }
-Add-Manual 'Steam > VRChat > Properties > General' 'Enable Steam Overlay while in-game' 'Off if you never use Shift+Tab in VRChat (one less hook in the game; VR dashboard is not affected)'
 $vrAdvice = Get-VrAdvice $hw $headset $plan
 
 Write-Title 'Set these yourself (the tool can''t safely change them)'
@@ -1582,6 +1746,32 @@ if (Test-Planned 'steamvr') {
         Set-SteamVRResolution $manifest $vrSettingsPath $plan.VrPerApp
         Set-ChangeStatus 'steamvr' 'applied'
         Write-Ok "SteamVR render resolution for VRChat set to $($plan.VrPerApp)%."
+    }
+}
+
+if (Test-Planned 'vrc.') {
+    if ($VRChatRegKey -eq 'HKCU:\Software\VRChat\VRChat' -and (Get-Process -Name 'VRChat' -ErrorAction SilentlyContinue)) {
+        Set-ChangeStatus 'vrc.' 'skipped' 'close VRChat and run again'
+        Write-Skip 'VRChat is running, so its own settings were not changed (it saves over them when it closes). Close VRChat and run this again.'
+    } else {
+        foreach ($pp in @($prefPlan | Where-Object { $_.Change })) {
+            if ($PSCmdlet.ShouldProcess($pp.Label, "Set to $(& $pp.Show $pp.Target)")) {
+                Set-RegistryValueTracked $manifest $VRChatRegKey (Get-UnityPrefName $pp.Name) $pp.Target 'DWord'
+                Set-ChangeStatus "vrc.$($pp.Name)" 'applied'
+                Write-Ok "VRChat setting: $($pp.Label) -> $(& $pp.Show $pp.Target)"
+            }
+        }
+    }
+}
+
+if (Test-Planned 'steam.overlay') {
+    if (Test-SteamRunning) {
+        Set-ChangeStatus 'steam.overlay' 'skipped' 'close Steam (Steam > Exit) and run again'
+        Write-Skip 'Steam is running, so the Steam overlay setting for VRChat was not changed. Exit Steam and run this again.'
+    } elseif ($PSCmdlet.ShouldProcess($localCfg, 'Turn off the Steam overlay for VRChat')) {
+        Set-SteamOverlayTracked $manifest $localCfg
+        Set-ChangeStatus 'steam.overlay' 'applied'
+        Write-Ok 'Steam overlay turned off for VRChat only.'
     }
 }
 

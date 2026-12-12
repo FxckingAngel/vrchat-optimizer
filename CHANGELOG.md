@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.4.0 (2026-12-12)
+
+- Applies VRChat's own settings for you (only while VRChat is closed, backed up, undone by Restore):
+  anti-aliasing (never lowered), Use Impostor as Fallback, Particle Limiter. `-SkipVRChatSettings`.
+- Turns off the Steam overlay for VRChat only (`-KeepSteamOverlay` keeps it).
+- Default mode no longer raises SteamVR resolution for VRChat; it keeps what you have.
+- `--fps` cap now also covers the headset's refresh, so a 60-99 Hz monitor never caps VR.
+- Advice depends on the PC: "add a second RAM stick" only with one stick; "a faster CPU" only on
+  entry-level CPUs.
+
 ## 3.3.0 (2026-12-11)
 
 - CPU auto-tune: tests VRChat's official CPU launch options (Standard, P-cores on Intel hybrid,

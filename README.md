@@ -55,7 +55,9 @@ launch options, frame pacing and streaming. If you *want* to trade detail for FP
 | VRChat `config.json` | Bigger download cache (sized to your free disk), 4K photos | Fewer re-downloads and hitches when people load in |
 | SteamVR (VRChat only) | Per-app render resolution matched to your GPU and headset, only ever raised in the default mode | Supersampling is the best VR anti-aliasing |
 | Steam (VRChat only) | VRChat's launch options: `--fps=<your refresh>` above 90 Hz, `--process-priority=1`, `--main-thread-priority=1`. Your own flags are kept. Only while Steam is closed | Official VRChat flags: VRChat gets CPU time first and isn't capped at 90 FPS |
-| Windows graphics setting for VRChat.exe | High-performance GPU | Avoids the wrong GPU on laptops |
+| VRChat's own settings | Anti-aliasing on (x2 in VR when SteamVR already supersamples, never lowered), Use Impostor as Fallback on, Particle Limiter on. Only while VRChat is closed | Smoother edges; blocked avatars look like themselves; protection from particle-spam avatars |
+| Steam overlay (VRChat only) | Off (`-KeepSteamOverlay` keeps it) | One less hook in the game |
+| Windows graphics setting for VRChat.exe | High-performance GPU, optimizations for windowed games | Avoids the wrong GPU on laptops, smoother desktop frame pacing |
 
 ## Memory check
 
@@ -80,17 +82,14 @@ Every old value is saved first to `%LOCALAPPDATA%\VRChatOptimizer\backups\<date>
 
 ## What it tells you to do (tailored to your PC)
 
-- **Anti-aliasing level** for desktop and VR, mirror resolution, shadows, avatar limits.
+- **Mirror resolution, shadows, avatar limits** for your hardware.
 - **DLDSR / VSR** for desktop: the exact factor and resolution for your monitor. This is
   the biggest anti-aliasing upgrade available on desktop.
 - **NVIDIA / AMD driver profile** settings for VRChat.
 - **Headset and streaming** settings: refresh rate, plus codec and bitrate for Steam Link,
   Virtual Desktop or Quest Link based on your GPU (AV1 where both GPU and headset support it).
-- **Anti-aliasing:** reads VRChat's log, and if anti-aliasing is off it says exactly where to
-  turn it on and which level your GPU can afford.
-
-These aren't automated because changing them needs either VRChat's internal settings
-storage or a third-party driver tool, and this project only uses official, documented paths.
+These stay manual: driver profiles need a third-party tool, headset settings live in the
+headset, and the rest are taste calls where the right value depends on you.
 
 ## Anti-aliasing cheat sheet
 

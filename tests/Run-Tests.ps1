@@ -24,6 +24,7 @@ if ($app.PSObject.Properties['resolutionScale']) { throw 'Auto mode lowered VR r
 $lcNow = [System.IO.File]::ReadAllText($lc)
 if ($lcNow -notmatch '"438100"\s*\{\s*"LaunchOptions"\s+"--fps=120 --process-priority=1 --main-thread-priority=1"') { throw "launch options not written: $lcNow" }
 if ($lcNow -notmatch '"LaunchOptions"\s+"-other"') { throw 'other game launch options changed' }
+if ($lcNow -notmatch '"apps"\s*\{\s*"2767030"\s*\{\s*"OverlayAppEnable"\s+"1"\s*\}\s*"438100"\s*\{\s*"OverlayAppEnable"\s+"0"\s*\}') { throw "Steam overlay for VRChat not turned off (or another game's changed): $lcNow" }
 & $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk
 $beforeLcBytes = [System.IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'localconfig.sample.vdf'))
 if ([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($lc)) -ne [Convert]::ToBase64String($beforeLcBytes)) { throw 'localconfig.vdf not byte-identical after restore' }
@@ -96,6 +97,29 @@ if ([Convert]::ToBase64String([System.IO.File]::ReadAllBytes($lc)) -ne [Convert]
 & $script @common -Yes -SkipWindows -NoAutoTune | Out-Null
 if ([System.IO.File]::ReadAllText($lc) -match 'affinity') { throw '-NoAutoTune still changed CPU flags' }
 & $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk | Out-Null
+
+if ($env:OS -eq 'Windows_NT') {
+    $rk = 'HKCU:\Software\VRChatOptimizerTest\VRChat'
+    Remove-Item -Path 'HKCU:\Software\VRChatOptimizerTest' -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -Path $rk -Force | Out-Null
+    New-ItemProperty -Path $rk -Name 'VRC_IMPOSTOR_WHEN_AVAILABLE_h287131121' -Value 0 -PropertyType DWord | Out-Null
+    New-ItemProperty -Path $rk -Name 'UNRELATED_SETTING_h1' -Value 7 -PropertyType DWord | Out-Null
+    & $script @common -Yes -SkipWindows -VRChatRegKey $rk | Out-Null
+    $p = Get-ItemProperty -Path $rk
+    if ($p.'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722' -ne 2) { throw "anti-aliasing not set: $($p.'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722')" }
+    if ($p.'VRC_IMPOSTOR_WHEN_AVAILABLE_h287131121' -ne 1) { throw 'impostor fallback not turned on' }
+    if ($p.'VRC_LIMIT_PARTICLE_SYSTEMS_h1481531850' -ne 1) { throw 'particle limiter not turned on' }
+    if ($p.'UNRELATED_SETTING_h1' -ne 7) { throw 'unrelated VRChat setting changed' }
+    & $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk -VRChatRegKey $rk | Out-Null
+    $p = Get-ItemProperty -Path $rk
+    if ($p.'VRC_IMPOSTOR_WHEN_AVAILABLE_h287131121' -ne 0) { throw 'impostor setting not restored' }
+    if ($p.PSObject.Properties['VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722'] -or $p.PSObject.Properties['VRC_LIMIT_PARTICLE_SYSTEMS_h1481531850']) { throw 'added VRChat settings not removed on restore' }
+    New-ItemProperty -Path $rk -Name 'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722' -Value 8 -PropertyType DWord -Force | Out-Null
+    & $script @common -Yes -SkipWindows -VRChatRegKey $rk | Out-Null
+    if ((Get-ItemProperty -Path $rk).'VRC_ADVANCED_GRAPHICS_ANTIALIASING_h4197584722' -ne 8) { throw 'anti-aliasing was lowered' }
+    & $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk -VRChatRegKey $rk | Out-Null
+    Remove-Item -Path 'HKCU:\Software\VRChatOptimizerTest' -Recurse -Force
+}
 
 Remove-Item -Recurse -Force $root
 Write-Host 'ALL TESTS PASSED' -ForegroundColor Green
