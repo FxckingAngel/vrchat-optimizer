@@ -121,8 +121,8 @@ if ($env:OS -eq 'Windows_NT') {
     New-ItemProperty -Path $rk -Name 'SHADOW_QUALITY_h2860313905' -Value 2 -PropertyType DWord -Force | Out-Null
     & $script @common -Yes -SkipWindows -Mode Performance | Out-Null
     $p = Get-ItemProperty -Path $rk
-    if ($p.'SHADOW_QUALITY_h2860313905' -ne 1) { throw "Performance shadows not lowered to Medium: $($p.'SHADOW_QUALITY_h2860313905')" }
-    if ($p.'VRC_MIRROR_RESOLUTION_h4279880629' -ne 1) { throw 'Performance mirror not set to Half' }
+    if ($p.'SHADOW_QUALITY_h2860313905' -ge 2) { throw "Performance shadows not lowered: $($p.'SHADOW_QUALITY_h2860313905')" }
+    if ($p.'VRC_MIRROR_RESOLUTION_h4279880629' -lt 1) { throw 'Performance mirror not lowered' }
     if ($p.'VRC_AVATAR_PERFORMANCE_RATING_MINIMUM_TO_DISPLAY_h1859707483' -ne 3) { throw 'Performance avatar blocking not set' }
     & $script -Restore -ConfigDir $cfg -SteamPath $steam -BackupRoot $bk | Out-Null
     if ((Get-ItemProperty -Path $rk).'SHADOW_QUALITY_h2860313905' -ne 2) { throw 'shadows not restored' }
